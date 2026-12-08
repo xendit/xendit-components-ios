@@ -60,7 +60,7 @@ struct XenditSheetView: View {
                         stateStore.awaitingPaymentAction = nil
                         stateStore.isPolling = false
                         stateStore.isSubmitting = false
-                        sdk.poller.stopPolling()
+                        sdk.stopSessionUpdates()
                     }
                 )
                 .ignoresSafeArea()
@@ -95,6 +95,7 @@ struct XenditSheetView: View {
                 if !sdk.sessionReachedTerminalState {
                     sdk.telemetry?.append(TelemetryEvents.abandon(success: true))
                 }
+                sdk.stopSessionUpdates()
                 onResult(.dismissed)
             }) {
                 Image("xdt_arrow_left_24", bundle: .module)
@@ -308,15 +309,19 @@ struct XenditSheetView: View {
     }
     
     private func resumePolling() {
-        dismissAction()
-        if !sdk.poller.isPolling || !stateStore.isPolling {
+        clearActionState()
+        if !sdk.isSessionUpdateRunning || !stateStore.isPolling {
             stateStore.isPolling = true
         }
-        sdk.poller.stopPolling()
-        sdk.poller.resumePolling()
+        sdk.resumeSessionUpdates()
     }
-    
+
     private func dismissAction() {
+        sdk.stopSessionUpdates()
+        clearActionState()
+    }
+
+    private func clearActionState() {
         stateStore.activeAction = nil
         stateStore.isSubmitting = false
         stateStore.isPolling = false

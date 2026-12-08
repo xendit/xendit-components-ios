@@ -39,6 +39,9 @@ final class SDKStateStore: ObservableObject {
     /// Raw session response, kept for use in marshal functions.
     var rawSession: SessionResponse.Session?
 
+    /// Experiment flags from the session response.
+    var experiments: [String: JSONValue] = [:]
+
     var isFormValid: Bool {
         guard let displayChannel = currentChannel else { return false }
         let effectiveChannel: SessionResponse.Channel
