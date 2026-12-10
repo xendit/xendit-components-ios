@@ -4,8 +4,16 @@
 //
 
 import Foundation
+import LDSwiftEventSource
 
 // MARK: - EventSource Types
+
+/// A single parsed Server-Sent Event frame.
+struct SSEEvent: Equatable {
+    let event: String
+    let data: String
+    let id: String?
+}
 
 enum EventSourceReadyState: Equatable {
     case connecting
@@ -26,73 +34,73 @@ protocol EventSourceProtocol: AnyObject {
     func close()
 }
 
-// MARK: - URLSessionEventSource
+// MARK: - LDEventSourceAdapter
 
-/// W3C EventSource-compatible SSE client built on `URLSessionDataDelegate`.
+/// `EventSourceProtocol` adapter backed by `LDSwiftEventSource.EventSource`.
 ///
-/// All delegate callbacks and state transitions execute serially on `delegateQueue`
-/// (defaulting to `.main`).
-final class URLSessionEventSource: EventSourceProtocol {
-    static let defaultRetryInterval: TimeInterval = 3.0
+/// All `EventSourceProtocol` state transitions and `onEvent` callbacks are delivered
+/// serially on `callbackQueue` (defaulting to `.main`).
+final class LDEventSourceAdapter: EventSourceProtocol {
+    static let defaultReconnectTime: TimeInterval = 1.0
+    static let defaultMaxReconnectTime: TimeInterval = 30.0
 
-    private final class DelegateProxy: NSObject, URLSessionDataDelegate {
-        weak var owner: URLSessionEventSource?
+    private final class HandlerProxy: EventHandler {
+        weak var owner: LDEventSourceAdapter?
 
-        func urlSession(
-            _ session: URLSession,
-            dataTask: URLSessionDataTask,
-            didReceive response: URLResponse,
-            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-        ) {
-            guard let owner else {
-                completionHandler(.cancel)
-                return
-            }
-            owner.handleResponse(response, for: dataTask, completionHandler: completionHandler)
+        func onOpened() {
+            owner?.handleOpened()
         }
 
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            owner?.handleData(data, for: dataTask)
+        func onClosed() {
+            // `LDSwiftEventSource` invokes `onClosed()` after explicit `stop()` or
+            // immediately following `onError(error:)` / `connectionErrorHandler`.
+            // All relevant state transitions are handled in those paths.
         }
 
-        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            owner?.handleCompletion(error: error, for: task)
+        func onMessage(eventType: String, messageEvent: MessageEvent) {
+            owner?.handleMessage(eventType: eventType, messageEvent: messageEvent)
+        }
+
+        func onComment(comment: String) {
+            // SSE comment lines are ignored.
+        }
+
+        func onError(error: Error) {
+            owner?.handleTransientError(error)
         }
     }
 
     private let baseRequest: URLRequest?
     private let sessionConfiguration: URLSessionConfiguration
-    private let defaultRetryInterval: TimeInterval
-    private let timerScheduler: StreamTimerScheduler
-    private let delegateQueue: OperationQueue
+    private let reconnectTime: TimeInterval
+    private let maxReconnectTime: TimeInterval
+    private let callbackQueue: DispatchQueue
 
-    private var session: URLSession?
-    private var activeTask: URLSessionDataTask?
-    private var parser = SSEParser()
-    private var reconnectToken: StreamTimerToken?
-    private var reconnectGeneration: UInt64 = 0
+    private var eventSource: LDSwiftEventSource.EventSource?
+    /// Weak reference to the active `HandlerProxy` so unit tests can assert that
+    /// `LDSwiftEventSource`'s internal `URLSession` and `EventSourceDelegate`
+    /// actually release after `close()`, `deinit`, or `UnsuccessfulResponseError`.
+    private(set) weak var activeHandlerForTesting: AnyObject?
 
     private(set) var readyState: EventSourceReadyState = .connecting
     var onEvent: ((EventSourceEvent) -> Void)?
 
     init(
         request: URLRequest?,
-        sessionConfiguration: URLSessionConfiguration = URLSessionEventSource.defaultSessionConfiguration(),
-        defaultRetryInterval: TimeInterval = URLSessionEventSource.defaultRetryInterval,
-        timerScheduler: StreamTimerScheduler = DispatchQueueTimerScheduler(queue: .main),
-        delegateQueue: OperationQueue = .main
+        sessionConfiguration: URLSessionConfiguration = LDEventSourceAdapter.defaultSessionConfiguration(),
+        reconnectTime: TimeInterval = LDEventSourceAdapter.defaultReconnectTime,
+        maxReconnectTime: TimeInterval = LDEventSourceAdapter.defaultMaxReconnectTime,
+        callbackQueue: DispatchQueue = .main
     ) {
         self.baseRequest = request
-        self.sessionConfiguration = sessionConfiguration
-        self.defaultRetryInterval = defaultRetryInterval
-        self.timerScheduler = timerScheduler
-        self.delegateQueue = delegateQueue
+        self.sessionConfiguration = (sessionConfiguration.copy() as? URLSessionConfiguration) ?? sessionConfiguration
+        self.reconnectTime = reconnectTime
+        self.maxReconnectTime = maxReconnectTime
+        self.callbackQueue = callbackQueue
     }
 
     deinit {
-        cancelReconnect()
-        activeTask?.cancel()
-        session?.invalidateAndCancel()
+        eventSource?.stop()
     }
 
     static func defaultSessionConfiguration() -> URLSessionConfiguration {
@@ -106,155 +114,116 @@ final class URLSessionEventSource: EventSourceProtocol {
     }
 
     func connect() {
-        guard readyState != .closed, activeTask == nil else { return }
-        guard let baseRequest else {
-            failPermanently()
+        guard readyState != .closed, eventSource == nil else { return }
+        guard let baseRequest,
+              let url = baseRequest.url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            if callbackQueue === DispatchQueue.main && !Thread.isMainThread {
+                callbackQueue.async { [weak self] in
+                    self?.failPermanently()
+                }
+            } else {
+                failPermanently()
+            }
             return
         }
 
-        if session == nil {
-            let proxy = DelegateProxy()
-            proxy.owner = self
-            session = URLSession(
-                configuration: sessionConfiguration,
-                delegate: proxy,
-                delegateQueue: delegateQueue
-            )
-        }
+        let proxy = HandlerProxy()
+        proxy.owner = self
+        activeHandlerForTesting = proxy
 
-        startTask(with: baseRequest)
+        let config = makeEventSourceConfig(for: baseRequest, url: url, handler: proxy)
+
+        readyState = .connecting
+        let source = LDSwiftEventSource.EventSource(config: config)
+        eventSource = source
+        source.start()
     }
 
     func close() {
         guard readyState != .closed else { return }
         readyState = .closed
-        cancelReconnect()
         onEvent = nil
-        activeTask?.cancel()
-        activeTask = nil
-        session?.invalidateAndCancel()
-        session = nil
+        eventSource?.stop()
+        eventSource = nil
+    }
+
+    // MARK: - Internal Configuration Helper
+
+    func makeEventSourceConfig(
+        for request: URLRequest,
+        url: URL,
+        handler: EventHandler
+    ) -> LDSwiftEventSource.EventSource.Config {
+        var config = LDSwiftEventSource.EventSource.Config(handler: handler, url: url)
+        config.method = request.httpMethod ?? "GET"
+        config.body = request.httpBody
+        let safeReconnectTime = reconnectTime.isFinite ? max(0, reconnectTime) : Self.defaultReconnectTime
+        let safeMaxReconnectTime = maxReconnectTime.isFinite
+            ? max(maxReconnectTime, safeReconnectTime)
+            : max(Self.defaultMaxReconnectTime, safeReconnectTime)
+        config.reconnectTime = safeReconnectTime
+        config.maxReconnectTime = safeMaxReconnectTime
+        let requestTimeout = sessionConfiguration.timeoutIntervalForRequest
+        if requestTimeout.isFinite && requestTimeout > 0 {
+            config.idleTimeout = requestTimeout
+        }
+        config.urlSessionConfiguration = sessionConfiguration
+
+        var headers = request.allHTTPHeaderFields ?? [:]
+        if let lastEventIdKey = headers.keys.first(where: { $0.caseInsensitiveCompare("Last-Event-ID") == .orderedSame }),
+           let initialLastEventId = headers.removeValue(forKey: lastEventIdKey) {
+            config.lastEventId = initialLastEventId
+        }
+        config.headers = headers
+
+        config.connectionErrorHandler = { [weak self] error in
+            guard let self else { return .shutdown }
+            if error is UnsuccessfulResponseError {
+                self.callbackQueue.async { [weak self] in
+                    self?.failPermanently()
+                }
+                return .shutdown
+            }
+            return .proceed
+        }
+
+        return config
     }
 
     // MARK: - Private
 
-    private func startTask(with baseRequest: URLRequest) {
-        cancelReconnect()
-
-        var request = baseRequest
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        if request.value(forHTTPHeaderField: "Accept") == nil {
-            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        }
-        if request.value(forHTTPHeaderField: "Cache-Control") == nil {
-            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        }
-        if let lastEventId = parser.lastEventId, !lastEventId.isEmpty {
-            request.setValue(lastEventId, forHTTPHeaderField: "Last-Event-ID")
-        }
-
-        parser.resetForReconnect()
-        readyState = .connecting
-
-        guard let task = session?.dataTask(with: request) else {
-            failPermanently()
-            return
-        }
-        activeTask = task
-        task.resume()
-    }
-
-    private func handleResponse(
-        _ response: URLResponse,
-        for task: URLSessionDataTask,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        guard readyState != .closed, task === activeTask else {
-            completionHandler(.cancel)
-            return
-        }
-
-        guard let httpResponse = response as? HTTPURLResponse,
-              httpResponse.statusCode == 200 else {
-            completionHandler(.cancel)
-            failPermanently()
-            return
-        }
-
-        let rawContentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? ""
-        let mediaType = rawContentType
-            .split(separator: ";", maxSplits: 1)
-            .first?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-
-        guard mediaType == "text/event-stream" else {
-            completionHandler(.cancel)
-            failPermanently()
-            return
-        }
-
-        readyState = .open
-        completionHandler(.allow)
-        onEvent?(.open)
-    }
-
-    private func handleData(_ data: Data, for task: URLSessionDataTask) {
-        guard readyState == .open, task === activeTask else { return }
-
-        let events = parser.feed(data)
-        for sseEvent in events {
-            guard readyState != .closed, task === activeTask else { return }
-            onEvent?(.message(sseEvent))
+    private func handleOpened() {
+        callbackQueue.async { [weak self] in
+            guard let self, self.readyState != .closed else { return }
+            self.readyState = .open
+            self.onEvent?(.open)
         }
     }
 
-    private func handleCompletion(error: Error?, for task: URLSessionTask) {
-        guard readyState != .closed, task === activeTask else { return }
-
-        activeTask = nil
-        readyState = .connecting
-        onEvent?(.connectionError(readyState: .connecting))
-
-        // Listener may have closed the EventSource synchronously (e.g. MAX_DROPS).
-        guard readyState == .connecting, let baseRequest else { return }
-
-        let delay: TimeInterval
-        if let retryMs = parser.retryMilliseconds {
-            delay = TimeInterval(retryMs) / 1000.0
-        } else {
-            delay = defaultRetryInterval
-        }
-        scheduleReconnect(after: delay, request: baseRequest)
-    }
-
-    private func scheduleReconnect(after delay: TimeInterval, request: URLRequest) {
-        cancelReconnect()
-        reconnectGeneration &+= 1
-        let expectedGeneration = reconnectGeneration
-        reconnectToken = timerScheduler.schedule(after: delay) { [weak self] in
-            guard let self,
-                  self.reconnectGeneration == expectedGeneration,
-                  self.readyState == .connecting,
-                  self.activeTask == nil else { return }
-            self.startTask(with: request)
+    private func handleMessage(eventType: String, messageEvent: MessageEvent) {
+        let id = messageEvent.lastEventId.isEmpty ? nil : messageEvent.lastEventId
+        let sseEvent = SSEEvent(event: eventType, data: messageEvent.data, id: id)
+        callbackQueue.async { [weak self] in
+            guard let self, self.readyState != .closed else { return }
+            self.onEvent?(.message(sseEvent))
         }
     }
 
-    private func cancelReconnect() {
-        reconnectGeneration &+= 1
-        reconnectToken?.cancel()
-        reconnectToken = nil
+    private func handleTransientError(_ error: Error) {
+        callbackQueue.async { [weak self] in
+            guard let self, self.readyState != .closed else { return }
+            self.readyState = .connecting
+            self.onEvent?(.connectionError(readyState: .connecting))
+        }
     }
 
     private func failPermanently() {
         guard readyState != .closed else { return }
         readyState = .closed
-        cancelReconnect()
-        activeTask?.cancel()
-        activeTask = nil
-        session?.invalidateAndCancel()
-        session = nil
+        eventSource?.stop()
+        eventSource = nil
         let handler = onEvent
         onEvent = nil
         handler?(.connectionError(readyState: .closed))

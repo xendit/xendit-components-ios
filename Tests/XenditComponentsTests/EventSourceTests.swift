@@ -1,12 +1,13 @@
 //
-//  URLSessionEventSourceTests.swift
+//  EventSourceTests.swift
 //  XenditComponentsTests
 //
 
+import LDSwiftEventSource
 import XCTest
 @testable import XenditComponents
 
-final class URLSessionEventSourceTests: XCTestCase {
+final class EventSourceTests: XCTestCase {
 
     // MARK: - MockURLProtocol
 
@@ -139,6 +140,14 @@ final class URLSessionEventSourceTests: XCTestCase {
         }
     }
 
+    private final class NoOpEventHandler: EventHandler {
+        func onOpened() {}
+        func onClosed() {}
+        func onMessage(eventType: String, messageEvent: MessageEvent) {}
+        func onComment(comment: String) {}
+        func onError(error: Error) {}
+    }
+
     // MARK: - Helpers
 
     private var activeTestIds: [String] = []
@@ -221,10 +230,10 @@ final class URLSessionEventSourceTests: XCTestCase {
         }
     }
 
-    // MARK: - EventSource Tests
+    // MARK: - Session Configuration & Header Preservation Tests
 
     func testDefaultSessionConfigurationSharesSharedCookieStorage() {
-        let config = URLSessionEventSource.defaultSessionConfiguration()
+        let config = LDEventSourceAdapter.defaultSessionConfiguration()
         XCTAssertTrue(config.httpCookieStorage === HTTPCookieStorage.shared)
         XCTAssertTrue(config.httpShouldSetCookies)
         XCTAssertEqual(config.requestCachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
@@ -234,33 +243,126 @@ final class URLSessionEventSourceTests: XCTestCase {
         XCTAssertFalse(config.waitsForConnectivity)
     }
 
-    func testConnectOpensAndDeliversChunkedEventsIncludingServerError() {
+    func testEventSourceConfigPreservesSessionConfigurationHeadersAndLastEventId() throws {
+        let api = CheckoutAPI()
+        let apiConfig = APIClient.Config(appVersion: "v1.2.0", bundleHostId: "com.example.merchant")
+        var request = try XCTUnwrap(api.makeStreamRequest(
+            baseURL: URL(string: "https://checkout-ui-gateway.xendit.co")!,
+            sessionAuthKey: "ps-auth-123",
+            tokenRequestId: "tr-1",
+            config: apiConfig
+        ))
+        request.setValue("evt-initial", forHTTPHeaderField: "Last-Event-ID")
+
+        let adapter = LDEventSourceAdapter(request: request)
+        let ldConfig = adapter.makeEventSourceConfig(
+            for: request,
+            url: try XCTUnwrap(request.url),
+            handler: NoOpEventHandler()
+        )
+
+        let resolvedSessionConfig = ldConfig.urlSessionConfiguration
+        XCTAssertTrue(resolvedSessionConfig.httpCookieStorage === HTTPCookieStorage.shared)
+        XCTAssertTrue(resolvedSessionConfig.httpShouldSetCookies)
+        XCTAssertEqual(resolvedSessionConfig.requestCachePolicy, .reloadIgnoringLocalAndRemoteCacheData)
+        XCTAssertNil(resolvedSessionConfig.urlCache)
+        XCTAssertEqual(resolvedSessionConfig.timeoutIntervalForRequest, 60)
+        XCTAssertEqual(resolvedSessionConfig.timeoutIntervalForResource, 60 * 60 * 24)
+        XCTAssertFalse(resolvedSessionConfig.waitsForConnectivity)
+
+        XCTAssertEqual(ldConfig.headers["x-ios-components-version"], "1.2.0")
+        XCTAssertEqual(ldConfig.headers["x-merchant-app-id"], "ios:com.example.merchant")
+        XCTAssertEqual(ldConfig.lastEventId, "evt-initial")
+        XCTAssertNil(ldConfig.headers["Last-Event-ID"])
+    }
+
+    func testWireRequestPreservesSDKHeadersAcrossReconnect() throws {
+        let testId = registerMock { _, attempt in
+            if attempt == 0 {
+                return MockStreamURLProtocol.Behavior(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/event-stream"],
+                    chunks: [Data("retry: 50\nevent: heartbeat\ndata: {}\n\n".utf8)],
+                    finishWithError: nil,
+                    keepOpen: false
+                )
+            } else {
+                return MockStreamURLProtocol.Behavior(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/event-stream"],
+                    chunks: [Data("event: update\ndata: {}\n\n".utf8)],
+                    keepOpen: true
+                )
+            }
+        }
+
+        let api = CheckoutAPI()
+        let apiConfig = APIClient.Config(appVersion: "v2.0.0", bundleHostId: "com.example.merchant")
+        var request = try XCTUnwrap(api.makeStreamRequest(
+            baseURL: URL(string: "https://example.test")!,
+            sessionAuthKey: "ps-headers",
+            tokenRequestId: nil,
+            config: apiConfig
+        ))
+        request.setValue(testId, forHTTPHeaderField: MockStreamURLProtocol.testIdHeader)
+
+        let source = LDEventSourceAdapter(
+            request: request,
+            sessionConfiguration: makeTestSessionConfiguration(),
+            reconnectTime: 0.05
+        )
+        defer { source.close() }
+
+        let exp = expectation(description: "Receives update after reconnect")
+        source.onEvent = { event in
+            if case .message(let sse) = event, sse.event == "update" {
+                exp.fulfill()
+            }
+        }
+        source.connect()
+
+        wait(for: [exp], timeout: 3.0)
+
+        let recorded = MockStreamURLProtocol.requests(for: testId)
+        XCTAssertEqual(recorded.count, 2)
+        for req in recorded {
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Accept"), "text/event-stream")
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Cache-Control"), "no-cache")
+            XCTAssertEqual(req.value(forHTTPHeaderField: "x-ios-components-version"), "2.0.0")
+            XCTAssertEqual(req.value(forHTTPHeaderField: "x-merchant-app-id"), "ios:com.example.merchant")
+        }
+    }
+
+    // MARK: - EventSource Adapter Tests
+
+    func testConnectOpensAndDeliversChunkedEventsOnMainThread() {
         let testId = registerMock { _, _ in
             MockStreamURLProtocol.Behavior(
                 statusCode: 200,
                 headers: ["Content-Type": "text/event-stream; charset=utf-8"],
                 chunks: [
-                    Data("event: heartbeat\ndata: {\"timestamp\":\"t1\"}\n\n".utf8),
+                    Data(": keep-alive comment\n\nevent: heartbeat\ndata: {\"timestamp\":\"t1\"}\n\n".utf8),
                     Data("event: update\nda".utf8),
-                    Data("ta: {\"ok\":true}\n\nevent: error\ndata: {\"error_code\":\"SESSION_STREAM_TIMEOUT\"}\n\n".utf8)
+                    Data("ta: {\"ok\":true}\n\ndata: default-event\n\nevent: error\ndata: {\"error_code\":\"SESSION_STREAM_TIMEOUT\"}\n\n".utf8)
                 ],
                 keepOpen: true
             )
         }
 
-        let source = URLSessionEventSource(
+        let source = LDEventSourceAdapter(
             request: makeTestRequest(testId: testId),
             sessionConfiguration: makeTestSessionConfiguration(),
-            defaultRetryInterval: 0.05
+            reconnectTime: 0.05
         )
         defer { source.close() }
 
         var events: [EventSourceEvent] = []
-        let expectation = expectation(description: "Receive open + 3 SSE messages")
+        let expectation = expectation(description: "Receive open + 4 SSE messages")
 
         source.onEvent = { event in
+            XCTAssertTrue(Thread.isMainThread, "EventSourceProtocol callbacks must run on the main thread")
             events.append(event)
-            if events.count == 4 {
+            if events.count == 5 {
                 expectation.fulfill()
             }
         }
@@ -273,6 +375,7 @@ final class URLSessionEventSourceTests: XCTestCase {
             .open,
             .message(SSEEvent(event: "heartbeat", data: "{\"timestamp\":\"t1\"}", id: nil)),
             .message(SSEEvent(event: "update", data: "{\"ok\":true}", id: nil)),
+            .message(SSEEvent(event: "message", data: "default-event", id: nil)),
             .message(SSEEvent(event: "error", data: "{\"error_code\":\"SESSION_STREAM_TIMEOUT\"}", id: nil))
         ])
 
@@ -282,8 +385,8 @@ final class URLSessionEventSourceTests: XCTestCase {
         XCTAssertEqual(recorded[0].value(forHTTPHeaderField: "Cache-Control"), "no-cache")
     }
 
-    func testNon200StatusRefusesStreamAndDoesNotReconnect() {
-        for status in [204, 404, 500] {
+    func testNon2xxAnd204StatusRefusesStreamAndDoesNotReconnect() {
+        for status in [204, 401, 404, 500] {
             let testId = registerMock { _, _ in
                 MockStreamURLProtocol.Behavior(
                     statusCode: status,
@@ -291,15 +394,16 @@ final class URLSessionEventSourceTests: XCTestCase {
                 )
             }
 
-            let source = URLSessionEventSource(
+            let source = LDEventSourceAdapter(
                 request: makeTestRequest(testId: testId),
                 sessionConfiguration: makeTestSessionConfiguration(),
-                defaultRetryInterval: 0.05
+                reconnectTime: 0.05
             )
 
             var events: [EventSourceEvent] = []
             let exp = expectation(description: "Refused for status \(status)")
             source.onEvent = { event in
+                XCTAssertTrue(Thread.isMainThread)
                 events.append(event)
                 exp.fulfill()
             }
@@ -311,43 +415,9 @@ final class URLSessionEventSourceTests: XCTestCase {
             XCTAssertEqual(events, [.connectionError(readyState: .closed)])
 
             // Wait past retry interval to prove no reconnect is attempted.
-            let noReconnectExp = expectation(description: "No reconnect")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { noReconnectExp.fulfill() }
+            let noReconnectExp = expectation(description: "No reconnect for status \(status)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { noReconnectExp.fulfill() }
             wait(for: [noReconnectExp], timeout: 1.0)
-            XCTAssertEqual(MockStreamURLProtocol.requests(for: testId).count, 1)
-        }
-    }
-
-    func testWrongContentTypeRefusesStreamAndDoesNotReconnect() {
-        let headerVariants: [[String: String]] = [
-            ["Content-Type": "application/json"],
-            ["Content-Type": "text/plain"],
-            [:]
-        ]
-
-        for headers in headerVariants {
-            let testId = registerMock { _, _ in
-                MockStreamURLProtocol.Behavior(statusCode: 200, headers: headers)
-            }
-
-            let source = URLSessionEventSource(
-                request: makeTestRequest(testId: testId),
-                sessionConfiguration: makeTestSessionConfiguration(),
-                defaultRetryInterval: 0.05
-            )
-
-            var events: [EventSourceEvent] = []
-            let exp = expectation(description: "Refused for headers \(headers)")
-            source.onEvent = { event in
-                events.append(event)
-                exp.fulfill()
-            }
-            source.connect()
-
-            wait(for: [exp], timeout: 2.0)
-
-            XCTAssertEqual(source.readyState, .closed)
-            XCTAssertEqual(events, [.connectionError(readyState: .closed)])
             XCTAssertEqual(MockStreamURLProtocol.requests(for: testId).count, 1)
         }
     }
@@ -377,10 +447,10 @@ final class URLSessionEventSourceTests: XCTestCase {
             }
         }
 
-        let source = URLSessionEventSource(
+        let source = LDEventSourceAdapter(
             request: makeTestRequest(testId: testId),
             sessionConfiguration: makeTestSessionConfiguration(),
-            defaultRetryInterval: 5.0 // server retry: 50ms must override this
+            reconnectTime: 5.0 // server retry: 50ms must override this
         )
         defer { source.close() }
 
@@ -388,6 +458,7 @@ final class URLSessionEventSourceTests: XCTestCase {
         let exp = expectation(description: "Reconnect and receive final event")
 
         source.onEvent = { event in
+            XCTAssertTrue(Thread.isMainThread)
             events.append(event)
             if case .message(let sse) = event, sse.event == "final" {
                 exp.fulfill()
@@ -436,10 +507,10 @@ final class URLSessionEventSourceTests: XCTestCase {
             }
         }
 
-        let source = URLSessionEventSource(
+        let source = LDEventSourceAdapter(
             request: makeTestRequest(testId: testId),
             sessionConfiguration: makeTestSessionConfiguration(),
-            defaultRetryInterval: 5.0
+            reconnectTime: 5.0
         )
         defer { source.close() }
 
@@ -447,6 +518,7 @@ final class URLSessionEventSourceTests: XCTestCase {
         let exp = expectation(description: "Reconnect after clean EOF")
 
         source.onEvent = { event in
+            XCTAssertTrue(Thread.isMainThread)
             events.append(event)
             if case .message(let sse) = event, sse.event == "heartbeat" {
                 exp.fulfill()
@@ -492,16 +564,17 @@ final class URLSessionEventSourceTests: XCTestCase {
             }
         }
 
-        let source = URLSessionEventSource(
+        let source = LDEventSourceAdapter(
             request: makeTestRequest(testId: testId),
             sessionConfiguration: makeTestSessionConfiguration(),
-            defaultRetryInterval: 0.05
+            reconnectTime: 0.05
         )
         defer { source.close() }
 
         var events: [EventSourceEvent] = []
         let exp = expectation(description: "Reconnects after offline error")
         source.onEvent = { event in
+            XCTAssertTrue(Thread.isMainThread)
             events.append(event)
             if case .message = event {
                 exp.fulfill()
@@ -519,7 +592,9 @@ final class URLSessionEventSourceTests: XCTestCase {
         XCTAssertEqual(MockStreamURLProtocol.requests(for: testId).count, 2)
     }
 
-    func testStreamWorkerWithURLSessionEventSourceEndToEnd() {
+    // MARK: - StreamWorker End-to-End Integration Tests
+
+    func testStreamWorkerWithLDEventSourceAdapterEndToEnd() {
         let completedSessionJSON = """
         {"session":{"payment_session_id":"ps-e2e","created":"2026-04-04T12:00:00.000Z","updated":"2026-04-04T12:00:00.000Z","status":"COMPLETED","reference_id":"ref-1","currency":"IDR","amount":50000,"country":"ID","expires_at":"2026-04-05T12:00:00.000Z","session_type":"PAY","mode":"COMPONENTS","locale":"en","components_configuration":{"origins":[]}}}
         """
@@ -537,14 +612,14 @@ final class URLSessionEventSourceTests: XCTestCase {
 
         var results: [PollResult] = []
         var fallbacks: [StreamFallbackReason] = []
-        let exp = expectation(description: "StreamWorker receives sessionComplete over URLSessionEventSource")
+        let exp = expectation(description: "StreamWorker receives sessionComplete over LDEventSourceAdapter")
 
         let worker = StreamWorker(
             eventSourceFactory: {
-                URLSessionEventSource(
+                LDEventSourceAdapter(
                     request: self.makeTestRequest(testId: testId),
                     sessionConfiguration: self.makeTestSessionConfiguration(),
-                    defaultRetryInterval: 0.05
+                    reconnectTime: 0.05
                 )
             },
             fallbackWorkerFactory: { _ in
@@ -607,10 +682,10 @@ final class URLSessionEventSourceTests: XCTestCase {
 
         let worker = StreamWorker(
             eventSourceFactory: {
-                URLSessionEventSource(
+                LDEventSourceAdapter(
                     request: self.makeTestRequest(testId: testId),
                     sessionConfiguration: self.makeTestSessionConfiguration(),
-                    defaultRetryInterval: 5.0
+                    reconnectTime: 5.0
                 )
             },
             fallbackWorkerFactory: { _ in
@@ -663,7 +738,7 @@ final class URLSessionEventSourceTests: XCTestCase {
 
         let worker = StreamWorker(
             eventSourceFactory: {
-                URLSessionEventSource(
+                LDEventSourceAdapter(
                     request: self.makeTestRequest(testId: testId),
                     sessionConfiguration: self.makeTestSessionConfiguration()
                 )
@@ -689,7 +764,69 @@ final class URLSessionEventSourceTests: XCTestCase {
         XCTAssertEqual(worker.summary, SessionUpdateSummary(mode: .streamFallbackPoll, fallbackReason: .streamRefused))
     }
 
-    func testURLSessionEventSourceDeallocatesWithoutRetainCycle() {
+    func testStreamWorkerFallsBackOnTooManyDropsEndToEnd() {
+        let testId = registerMock { _, _ in
+            MockStreamURLProtocol.Behavior(
+                sendResponse: false,
+                finishWithError: URLError(.networkConnectionLost),
+                keepOpen: false
+            )
+        }
+
+        final class SpyFallbackWorker: SessionUpdateWorker {
+            var isRunning = false
+            var summary: SessionUpdateSummary { SessionUpdateSummary(mode: .poll) }
+            private(set) var started = false
+            func start() { started = true; isRunning = true }
+            func stop() { isRunning = false }
+        }
+
+        var fallbacks: [StreamFallbackReason] = []
+        var createdFallback: SpyFallbackWorker?
+        let exp = expectation(description: "Falls back with too_many_drops after 3 transient failures")
+
+        let worker = StreamWorker(
+            eventSourceFactory: {
+                LDEventSourceAdapter(
+                    request: self.makeTestRequest(testId: testId),
+                    sessionConfiguration: self.makeTestSessionConfiguration(),
+                    reconnectTime: 0.05,
+                    maxReconnectTime: 0.25
+                )
+            },
+            fallbackWorkerFactory: { _ in
+                let spy = SpyFallbackWorker()
+                createdFallback = spy
+                return spy
+            },
+            onResult: { _ in },
+            onFallback: { reason in
+                fallbacks.append(reason)
+                exp.fulfill()
+            }
+        )
+        defer { worker.stop() }
+
+        worker.start()
+        wait(for: [exp], timeout: 3.0)
+
+        XCTAssertEqual(fallbacks, [.tooManyDrops])
+        XCTAssertEqual(createdFallback?.started, true)
+        XCTAssertEqual(worker.summary, SessionUpdateSummary(mode: .streamFallbackPoll, fallbackReason: .tooManyDrops))
+
+        let requestCountAtFallback = MockStreamURLProtocol.requests(for: testId).count
+        XCTAssertEqual(requestCountAtFallback, StreamWorker.maxDrops)
+
+        // Ensure stopped adapter does not keep reconnecting after fallback.
+        let settleExp = expectation(description: "No further reconnects after tooManyDrops")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { settleExp.fulfill() }
+        wait(for: [settleExp], timeout: 1.0)
+        XCTAssertEqual(MockStreamURLProtocol.requests(for: testId).count, requestCountAtFallback)
+    }
+
+    // MARK: - Lifecycle & Edge Case Tests
+
+    func testDeallocatesWithoutRetainCycle() {
         let testId = registerMock { _, _ in
             MockStreamURLProtocol.Behavior(
                 statusCode: 200,
@@ -699,11 +836,12 @@ final class URLSessionEventSourceTests: XCTestCase {
             )
         }
 
-        weak var weakSource: URLSessionEventSource?
+        weak var weakSource: LDEventSourceAdapter?
+        weak var weakHandler: AnyObject?
         let openedExp = expectation(description: "Opened")
 
         do {
-            let source = URLSessionEventSource(
+            let source = LDEventSourceAdapter(
                 request: makeTestRequest(testId: testId),
                 sessionConfiguration: makeTestSessionConfiguration()
             )
@@ -714,11 +852,20 @@ final class URLSessionEventSourceTests: XCTestCase {
                 }
             }
             source.connect()
+            weakHandler = source.activeHandlerForTesting
+            XCTAssertNotNil(weakHandler)
             wait(for: [openedExp], timeout: 2.0)
             // Intentionally drop strong reference without calling close()
         }
 
         XCTAssertNil(weakSource)
+
+        // `LDSwiftEventSource`'s `stop()` invalidates `URLSession` asynchronously on its delegateQueue;
+        // verify the underlying `EventSourceDelegate` and `HandlerProxy` actually deallocate.
+        let deallocPredicate = NSPredicate { _, _ in weakHandler == nil }
+        let deallocExp = expectation(for: deallocPredicate, evaluatedWith: nil)
+        wait(for: [deallocExp], timeout: 2.0)
+        XCTAssertNil(weakHandler)
     }
 
     func testExplicitCloseEmitsNoErrorAndPreventsReconnect() {
@@ -731,10 +878,10 @@ final class URLSessionEventSourceTests: XCTestCase {
             )
         }
 
-        let source = URLSessionEventSource(
+        let source = LDEventSourceAdapter(
             request: makeTestRequest(testId: testId),
             sessionConfiguration: makeTestSessionConfiguration(),
-            defaultRetryInterval: 0.05
+            reconnectTime: 0.05
         )
 
         var events: [EventSourceEvent] = []
@@ -772,7 +919,7 @@ final class URLSessionEventSourceTests: XCTestCase {
             )
         }
 
-        let source = URLSessionEventSource(
+        let source = LDEventSourceAdapter(
             request: makeTestRequest(testId: testId),
             sessionConfiguration: makeTestSessionConfiguration()
         )
@@ -790,12 +937,17 @@ final class URLSessionEventSourceTests: XCTestCase {
 
         wait(for: [exp], timeout: 2.0)
 
+        // Drain main queue so any queued second-event block executes and is verified to be ignored.
+        let drainExp = expectation(description: "Drain main queue")
+        DispatchQueue.main.async { drainExp.fulfill() }
+        wait(for: [drainExp], timeout: 1.0)
+
         XCTAssertEqual(receivedMessages, [SSEEvent(event: "final", data: "first", id: nil)])
         XCTAssertEqual(source.readyState, .closed)
     }
 
     func testNilRequestRefusesImmediately() {
-        let source = URLSessionEventSource(request: nil)
+        let source = LDEventSourceAdapter(request: nil)
         var events: [EventSourceEvent] = []
         source.onEvent = { events.append($0) }
 
@@ -803,5 +955,373 @@ final class URLSessionEventSourceTests: XCTestCase {
 
         XCTAssertEqual(source.readyState, .closed)
         XCTAssertEqual(events, [.connectionError(readyState: .closed)])
+    }
+
+    func testRequestWithNilURLRefusesImmediately() {
+        var request = URLRequest(url: URL(string: "https://example.test/stream")!)
+        request.url = nil
+        let source = LDEventSourceAdapter(request: request)
+        var events: [EventSourceEvent] = []
+        source.onEvent = { events.append($0) }
+
+        source.connect()
+
+        XCTAssertEqual(source.readyState, .closed)
+        XCTAssertEqual(events, [.connectionError(readyState: .closed)])
+    }
+
+    func testCheckoutAPIStreamSessionReturnsLDEventSourceAdapter() {
+        let api = CheckoutAPI()
+        let source = api.streamSession(
+            baseURL: URL(string: "https://checkout-ui-gateway.xendit.co")!,
+            sessionAuthKey: "ps-auth-123",
+            tokenRequestId: "tr-1"
+        )
+        XCTAssertTrue(source is LDEventSourceAdapter)
+        XCTAssertEqual(source.readyState, .connecting)
+        source.close()
+        XCTAssertEqual(source.readyState, .closed)
+    }
+
+    func testConnectIsIdempotentAndNoOpAfterClose() {
+        let testId = registerMock { _, _ in
+            MockStreamURLProtocol.Behavior(
+                statusCode: 200,
+                headers: ["Content-Type": "text/event-stream"],
+                chunks: [Data("event: heartbeat\ndata: {}\n\n".utf8)],
+                keepOpen: true
+            )
+        }
+
+        let source = LDEventSourceAdapter(
+            request: makeTestRequest(testId: testId),
+            sessionConfiguration: makeTestSessionConfiguration()
+        )
+
+        let openedExp = expectation(description: "Opened once")
+        var openCount = 0
+        source.onEvent = { event in
+            if case .open = event {
+                openCount += 1
+                openedExp.fulfill()
+            }
+        }
+
+        source.connect()
+        source.connect() // duplicate call must be ignored
+
+        wait(for: [openedExp], timeout: 2.0)
+
+        source.close()
+        source.connect() // call after close must be ignored
+
+        let settleExp = expectation(description: "Settle")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { settleExp.fulfill() }
+        wait(for: [settleExp], timeout: 1.0)
+
+        XCTAssertEqual(openCount, 1)
+        XCTAssertEqual(MockStreamURLProtocol.requests(for: testId).count, 1)
+        XCTAssertEqual(source.readyState, .closed)
+    }
+
+    func testCloseBeforeConnectPreventsConnection() {
+        let testId = registerMock { _, _ in
+            XCTFail("Should never issue a request when closed before connect")
+            return MockStreamURLProtocol.Behavior(statusCode: 200, keepOpen: true)
+        }
+
+        let source = LDEventSourceAdapter(
+            request: makeTestRequest(testId: testId),
+            sessionConfiguration: makeTestSessionConfiguration()
+        )
+
+        var events: [EventSourceEvent] = []
+        source.onEvent = { events.append($0) }
+
+        source.close()
+        source.connect()
+
+        XCTAssertEqual(source.readyState, .closed)
+        XCTAssertTrue(events.isEmpty)
+        XCTAssertTrue(MockStreamURLProtocol.requests(for: testId).isEmpty)
+    }
+
+    func testNonHTTPURLRefusesImmediatelyWithoutCrashing() {
+        let nonHTTPURLs = [
+            URL(string: "file:///etc/hosts")!,
+            URL(string: "data:text/plain,hello")!,
+            URL(string: "ftp://example.test/stream")!
+        ]
+
+        for url in nonHTTPURLs {
+            let source = LDEventSourceAdapter(request: URLRequest(url: url))
+            var events: [EventSourceEvent] = []
+            source.onEvent = { events.append($0) }
+
+            source.connect()
+
+            XCTAssertEqual(source.readyState, .closed, "Expected .closed for \(url)")
+            XCTAssertEqual(events, [.connectionError(readyState: .closed)], "Expected refused error for \(url)")
+        }
+    }
+
+    func testInvalidRequestFromBackgroundThreadDeliversFailureOnMainThread() {
+        let source = LDEventSourceAdapter(request: nil)
+        let exp = expectation(description: "Delivers refusal on main thread")
+        var events: [EventSourceEvent] = []
+        source.onEvent = { event in
+            XCTAssertTrue(Thread.isMainThread, "Failure callback must run on main thread")
+            events.append(event)
+            exp.fulfill()
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            source.connect()
+        }
+
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertEqual(source.readyState, .closed)
+        XCTAssertEqual(events, [.connectionError(readyState: .closed)])
+    }
+
+    func testInvalidReconnectTimesAreSanitizedWithoutCrashing() throws {
+        let url = URL(string: "https://example.test/stream")!
+        let request = URLRequest(url: url)
+
+        let negativeAdapter = LDEventSourceAdapter(
+            request: request,
+            reconnectTime: -5.0,
+            maxReconnectTime: -1.0
+        )
+        let negativeConfig = negativeAdapter.makeEventSourceConfig(for: request, url: url, handler: NoOpEventHandler())
+        XCTAssertEqual(negativeConfig.reconnectTime, 0)
+        XCTAssertEqual(negativeConfig.maxReconnectTime, 0)
+
+        let nonFiniteAdapter = LDEventSourceAdapter(
+            request: request,
+            reconnectTime: .nan,
+            maxReconnectTime: .infinity
+        )
+        let nonFiniteConfig = nonFiniteAdapter.makeEventSourceConfig(for: request, url: url, handler: NoOpEventHandler())
+        XCTAssertEqual(nonFiniteConfig.reconnectTime, LDEventSourceAdapter.defaultReconnectTime)
+        XCTAssertEqual(nonFiniteConfig.maxReconnectTime, LDEventSourceAdapter.defaultMaxReconnectTime)
+
+        // Verify a negative reconnectTime actually survives a real drop and reconnect without trapping.
+        let testId = registerMock { _, attempt in
+            if attempt == 0 {
+                return MockStreamURLProtocol.Behavior(
+                    sendResponse: false,
+                    finishWithError: URLError(.networkConnectionLost),
+                    keepOpen: false
+                )
+            } else {
+                return MockStreamURLProtocol.Behavior(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/event-stream"],
+                    chunks: [Data("event: heartbeat\ndata: {}\n\n".utf8)],
+                    keepOpen: true
+                )
+            }
+        }
+        let liveAdapter = LDEventSourceAdapter(
+            request: makeTestRequest(testId: testId),
+            sessionConfiguration: makeTestSessionConfiguration(),
+            reconnectTime: -1.0,
+            maxReconnectTime: -1.0
+        )
+        defer { liveAdapter.close() }
+
+        let exp = expectation(description: "Reconnects cleanly with sanitized zero delay")
+        liveAdapter.onEvent = { event in
+            if case .message = event {
+                exp.fulfill()
+            }
+        }
+        liveAdapter.connect()
+        wait(for: [exp], timeout: 2.0)
+    }
+
+    func testUnderlyingSessionAndDelegateDeallocateAfterHTTP500Shutdown() {
+        let testId = registerMock { _, _ in
+            MockStreamURLProtocol.Behavior(
+                statusCode: 500,
+                headers: ["Content-Type": "application/json"]
+            )
+        }
+
+        // Keep `source` strongly retained for the entire test to prove `failPermanently()`
+        // stops and invalidates `LDSwiftEventSource`'s internal `URLSession` on its own.
+        let source = LDEventSourceAdapter(
+            request: makeTestRequest(testId: testId),
+            sessionConfiguration: makeTestSessionConfiguration()
+        )
+        let refusedExp = expectation(description: "Refused on HTTP 500")
+        source.onEvent = { event in
+            if case .connectionError(readyState: .closed) = event {
+                refusedExp.fulfill()
+            }
+        }
+        source.connect()
+        weak var weakHandler: AnyObject?
+        weakHandler = source.activeHandlerForTesting
+        XCTAssertNotNil(weakHandler)
+
+        wait(for: [refusedExp], timeout: 2.0)
+
+        let deallocPredicate = NSPredicate { _, _ in weakHandler == nil }
+        let deallocExp = expectation(for: deallocPredicate, evaluatedWith: nil)
+        wait(for: [deallocExp], timeout: 2.0)
+        XCTAssertNil(weakHandler)
+        XCTAssertEqual(source.readyState, .closed)
+    }
+
+    func testUnderlyingSessionAndDelegateDeallocateAfterExplicitClose() {
+        let testId = registerMock { _, _ in
+            MockStreamURLProtocol.Behavior(
+                statusCode: 200,
+                headers: ["Content-Type": "text/event-stream"],
+                chunks: [Data("event: heartbeat\ndata: {}\n\n".utf8)],
+                keepOpen: true
+            )
+        }
+
+        let source = LDEventSourceAdapter(
+            request: makeTestRequest(testId: testId),
+            sessionConfiguration: makeTestSessionConfiguration()
+        )
+        let openedExp = expectation(description: "Opened")
+        source.onEvent = { event in
+            if case .open = event {
+                openedExp.fulfill()
+            }
+        }
+        source.connect()
+        weak var weakHandler: AnyObject?
+        weakHandler = source.activeHandlerForTesting
+        XCTAssertNotNil(weakHandler)
+
+        wait(for: [openedExp], timeout: 2.0)
+        source.close()
+
+        let deallocPredicate = NSPredicate { _, _ in weakHandler == nil }
+        let deallocExp = expectation(for: deallocPredicate, evaluatedWith: nil)
+        wait(for: [deallocExp], timeout: 2.0)
+        XCTAssertNil(weakHandler)
+    }
+
+    func testHTTP500AfterOpenAndTransientDropRefusesAndStopsReconnecting() {
+        let testId = registerMock { _, attempt in
+            if attempt == 0 {
+                return MockStreamURLProtocol.Behavior(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/event-stream"],
+                    chunks: [Data("retry: 50\nevent: heartbeat\ndata: {}\n\n".utf8)],
+                    finishWithError: URLError(.networkConnectionLost),
+                    finishDelay: 0.03,
+                    keepOpen: false
+                )
+            } else {
+                return MockStreamURLProtocol.Behavior(
+                    statusCode: 500,
+                    headers: ["Content-Type": "application/json"]
+                )
+            }
+        }
+
+        let source = LDEventSourceAdapter(
+            request: makeTestRequest(testId: testId),
+            sessionConfiguration: makeTestSessionConfiguration(),
+            reconnectTime: 0.05
+        )
+        defer { source.close() }
+
+        var events: [EventSourceEvent] = []
+        let closedExp = expectation(description: "Refused on HTTP 500 during reconnect")
+        source.onEvent = { event in
+            XCTAssertTrue(Thread.isMainThread)
+            events.append(event)
+            if case .connectionError(readyState: .closed) = event {
+                closedExp.fulfill()
+            }
+        }
+        source.connect()
+
+        wait(for: [closedExp], timeout: 3.0)
+
+        XCTAssertEqual(source.readyState, .closed)
+        XCTAssertEqual(events, [
+            .open,
+            .message(SSEEvent(event: "heartbeat", data: "{}", id: nil)),
+            .connectionError(readyState: .connecting),
+            .connectionError(readyState: .closed)
+        ])
+
+        let settleExp = expectation(description: "No further reconnect after HTTP 500")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { settleExp.fulfill() }
+        wait(for: [settleExp], timeout: 1.0)
+        XCTAssertEqual(MockStreamURLProtocol.requests(for: testId).count, 2)
+    }
+
+    func testRapidConnectCloseAndDropStressCycles() {
+        let testId = registerMock { _, attempt in
+            switch attempt % 3 {
+            case 0:
+                return MockStreamURLProtocol.Behavior(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/event-stream"],
+                    chunks: [
+                        Data("event: heartbeat\ndata: {\"i\":1}\n\n".utf8),
+                        Data("event: update\ndata: {\"i\":2}\n\n".utf8)
+                    ],
+                    finishWithError: URLError(.networkConnectionLost),
+                    finishDelay: 0.01,
+                    keepOpen: false
+                )
+            case 1:
+                return MockStreamURLProtocol.Behavior(
+                    statusCode: 500,
+                    headers: ["Content-Type": "application/json"]
+                )
+            default:
+                return MockStreamURLProtocol.Behavior(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/event-stream"],
+                    chunks: [Data("event: heartbeat\ndata: {}\n\n".utf8)],
+                    keepOpen: true
+                )
+            }
+        }
+
+        var weakHandlers: [() -> AnyObject?] = []
+        for idx in 0..<15 {
+            let source = LDEventSourceAdapter(
+                request: makeTestRequest(testId: testId),
+                sessionConfiguration: makeTestSessionConfiguration(),
+                reconnectTime: 0.01,
+                maxReconnectTime: 0.05
+            )
+            source.onEvent = { [weak source] event in
+                XCTAssertTrue(Thread.isMainThread)
+                if idx.isMultiple(of: 2), case .message = event {
+                    source?.close()
+                }
+            }
+            source.connect()
+            weak var handler: AnyObject?
+            handler = source.activeHandlerForTesting
+            weakHandlers.append { handler }
+
+            if idx.isMultiple(of: 3) {
+                source.close()
+            }
+            // Remaining instances drop out of scope without explicit close() to stress `deinit` races.
+        }
+
+        let allDeallocated = NSPredicate { _, _ in
+            weakHandlers.allSatisfy { $0() == nil }
+        }
+        let exp = expectation(for: allDeallocated, evaluatedWith: nil)
+        wait(for: [exp], timeout: 5.0)
+        XCTAssertTrue(weakHandlers.allSatisfy { $0() == nil })
     }
 }

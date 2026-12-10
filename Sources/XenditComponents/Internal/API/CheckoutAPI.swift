@@ -102,7 +102,7 @@ final class CheckoutAPI {
             sessionAuthKey: sessionAuthKey,
             tokenRequestId: tokenRequestId
         )
-        return URLSessionEventSource(request: request)
+        return LDEventSourceAdapter(request: request)
     }
 
     func getCardInfo(sessionAuthKey: String, query: CardInfoQuery) -> AnyPublisher<CardInfoResponse, APIClientError> {
