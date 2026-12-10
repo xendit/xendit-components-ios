@@ -40,7 +40,7 @@ final class SDKStateStore: ObservableObject {
     var rawSession: SessionResponse.Session?
 
     /// Experiment flags from the session response.
-    var experiments: [String: JSONValue] = [:]
+    var experiments: SessionResponse.Experiments?
 
     var isFormValid: Bool {
         guard let displayChannel = currentChannel else { return false }

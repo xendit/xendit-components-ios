@@ -19,7 +19,7 @@ extension SessionResponse {
         let channels: [Channel]?
         let channelUiGroups: [ChannelUIGroup]?
         let digitalWallets: DigitalWallets?
-        let experiments: [String: JSONValue]?
+        let experiments: Experiments?
         
         enum CodingKeys: String, CodingKey {
             case session, business, customer, channels

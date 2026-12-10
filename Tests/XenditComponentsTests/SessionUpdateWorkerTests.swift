@@ -133,7 +133,7 @@ final class SessionUpdateWorkerTests: XCTestCase {
         return try decoder.decode(SessionResponse.Response.self, from: Data(json.utf8))
     }
 
-    private func makeWorker(experiments: [String: JSONValue]?) -> SessionUpdateWorker {
+    private func makeWorker(experiments: SessionResponse.Experiments?) -> SessionUpdateWorker {
         SessionUpdateWorkerFactory.create(
             experiments: experiments,
             checkoutAPI: CheckoutAPI(),
@@ -148,13 +148,15 @@ final class SessionUpdateWorkerTests: XCTestCase {
 
     func testDecodeExperimentsStreamSessionTrue() throws {
         let response = try decodeSessionResponse(experimentsFragment: #"{"stream-session": true}"#)
-        XCTAssertEqual(response.experiments?["stream-session"], .bool(true))
+        XCTAssertEqual(response.experiments, SessionResponse.Experiments(streamSession: true))
+        XCTAssertEqual(response.experiments?.streamSession, true)
         XCTAssertTrue(SessionUpdateWorkerFactory.isStreamingEnabled(experiments: response.experiments))
     }
 
     func testDecodeExperimentsStreamSessionFalse() throws {
         let response = try decodeSessionResponse(experimentsFragment: #"{"stream-session": false}"#)
-        XCTAssertEqual(response.experiments?["stream-session"], .bool(false))
+        XCTAssertEqual(response.experiments, SessionResponse.Experiments(streamSession: false))
+        XCTAssertEqual(response.experiments?.streamSession, false)
         XCTAssertFalse(SessionUpdateWorkerFactory.isStreamingEnabled(experiments: response.experiments))
     }
 
@@ -168,7 +170,8 @@ final class SessionUpdateWorkerTests: XCTestCase {
         XCTAssertFalse(SessionUpdateWorkerFactory.isStreamingEnabled(experiments: nullValue.experiments))
 
         let empty = try decodeSessionResponse(experimentsFragment: "{}")
-        XCTAssertEqual(empty.experiments, [:])
+        XCTAssertEqual(empty.experiments, SessionResponse.Experiments(streamSession: nil))
+        XCTAssertNil(empty.experiments?.streamSession)
         XCTAssertFalse(SessionUpdateWorkerFactory.isStreamingEnabled(experiments: empty.experiments))
     }
 
@@ -186,13 +189,7 @@ final class SessionUpdateWorkerTests: XCTestCase {
         """
         let response = try decodeSessionResponse(experimentsFragment: fragment)
 
-        XCTAssertEqual(response.experiments?["stream-session"], .bool(true))
-        XCTAssertEqual(response.experiments?["variant"], .string("B"))
-        XCTAssertEqual(response.experiments?["threshold"], .int(42))
-        XCTAssertEqual(response.experiments?["ratio"], .double(0.75))
-        XCTAssertEqual(response.experiments?["tags"], .array([.string("a"), .int(1), .bool(true), .null]))
-        XCTAssertEqual(response.experiments?["nested"], .object(["enabled": .bool(false), "count": .int(3)]))
-        XCTAssertEqual(response.experiments?["unset"], .null)
+        XCTAssertEqual(response.experiments, SessionResponse.Experiments(streamSession: true))
         XCTAssertTrue(SessionUpdateWorkerFactory.isStreamingEnabled(experiments: response.experiments))
     }
 
@@ -202,7 +199,7 @@ final class SessionUpdateWorkerTests: XCTestCase {
         for raw in nonBoolValues {
             let response = try decodeSessionResponse(experimentsFragment: "{\"stream-session\": \(raw)}")
             XCTAssertNil(
-                response.experiments?["stream-session"]?.boolValue,
+                response.experiments?.streamSession,
                 "Expected \(raw) not to decode as Bool"
             )
             XCTAssertFalse(
@@ -215,21 +212,17 @@ final class SessionUpdateWorkerTests: XCTestCase {
     // MARK: - Factory Experiment Gating
 
     func testFactoryCreatesStreamWorkerOnlyWhenExperimentIsBoolTrue() {
-        let worker = makeWorker(experiments: ["stream-session": .bool(true)])
+        let worker = makeWorker(experiments: SessionResponse.Experiments(streamSession: true))
         XCTAssertTrue(worker is StreamWorker)
         XCTAssertEqual(worker.summary, SessionUpdateSummary(mode: .stream))
     }
 
     func testFactoryCreatesPollWorkerForAllOtherExperimentValues() {
-        let cases: [[String: JSONValue]?] = [
+        let cases: [SessionResponse.Experiments?] = [
             nil,
-            [:],
-            ["stream-session": .bool(false)],
-            ["stream-session": .string("true")],
-            ["stream-session": .int(1)],
-            ["stream-session": .double(1.0)],
-            ["stream-session": .null],
-            ["other-experiment": .bool(true)]
+            SessionResponse.Experiments(),
+            SessionResponse.Experiments(streamSession: nil),
+            SessionResponse.Experiments(streamSession: false)
         ]
 
         for experiments in cases {

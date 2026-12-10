@@ -216,7 +216,7 @@ public final class XenditComponents: ObservableObject {
                 self.stateStore.channelUiGroups = response.channelUiGroups ?? []
                 self.stateStore.phoneCountryCode = response.session.country
                 self.stateStore.digitalWallets = response.digitalWallets
-                self.stateStore.experiments = response.experiments ?? [:]
+                self.stateStore.experiments = response.experiments
 
                 self.applyMerchantPreferences()
 

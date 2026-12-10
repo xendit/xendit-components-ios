@@ -15,16 +15,6 @@ final class StreamWorker: SessionUpdateWorker {
     static let maxDrops = 3
     static let streamTimeoutCode = "SESSION_STREAM_TIMEOUT"
 
-    private struct StreamErrorData: Decodable {
-        let errorCode: String?
-        let message: String?
-
-        enum CodingKeys: String, CodingKey {
-            case errorCode = "error_code"
-            case message
-        }
-    }
-
     private let eventSourceFactory: () -> EventSourceProtocol
     private let fallbackWorkerFactory: (@escaping (PollResult) -> Void) -> SessionUpdateWorker
     private let onResult: (PollResult) -> Void
@@ -183,7 +173,7 @@ final class StreamWorker: SessionUpdateWorker {
 
     private func handleServerError(data: String) {
         let errorData = data.data(using: .utf8)
-            .flatMap { try? JSONDecoder().decode(StreamErrorData.self, from: $0) }
+            .flatMap { try? JSONDecoder().decode(APIResponse.ErrorObject.self, from: $0) }
         if errorData?.errorCode != Self.streamTimeoutCode {
             switchToFallback(.serverError)
         }

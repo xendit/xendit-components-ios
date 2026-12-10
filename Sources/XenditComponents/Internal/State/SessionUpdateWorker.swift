@@ -150,14 +150,12 @@ final class PollWorker: SessionUpdateWorker {
 // MARK: - Factory (Experiment Gating)
 
 enum SessionUpdateWorkerFactory {
-    static let streamExperimentKey = "stream-session"
-
-    static func isStreamingEnabled(experiments: [String: JSONValue]?) -> Bool {
-        experiments?[streamExperimentKey] == .bool(true)
+    static func isStreamingEnabled(experiments: SessionResponse.Experiments?) -> Bool {
+        experiments?.streamSession == true
     }
 
     static func create(
-        experiments: [String: JSONValue]?,
+        experiments: SessionResponse.Experiments?,
         checkoutAPI: CheckoutAPI,
         baseURL: URL,
         sessionAuthKey: String,
