@@ -730,6 +730,7 @@ final class EventSourceTests: XCTestCase {
             private(set) var started = false
             func start() { started = true; isRunning = true }
             func stop() { isRunning = false }
+            func resumeIfActive() -> Bool { isRunning }
         }
 
         var fallbacks: [StreamFallbackReason] = []
@@ -779,6 +780,7 @@ final class EventSourceTests: XCTestCase {
             private(set) var started = false
             func start() { started = true; isRunning = true }
             func stop() { isRunning = false }
+            func resumeIfActive() -> Bool { isRunning }
         }
 
         var fallbacks: [StreamFallbackReason] = []

@@ -47,25 +47,18 @@ extension PollResponse {
         }
     }
 
-    static func makeJSONDecoder() -> JSONDecoder {
+    private static let fractionalISO8601Style = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let standardISO8601Style = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
+    static func decode(from data: Data) -> PollResponse? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()
             let string = try container.decode(String.self)
 
-            if let date = APIClient.dateTimeFormatter.date(from: string) {
-                return date
-            }
-
-            let fractionalFormatter = ISO8601DateFormatter()
-            fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = fractionalFormatter.date(from: string) {
-                return date
-            }
-
-            let standardFormatter = ISO8601DateFormatter()
-            standardFormatter.formatOptions = [.withInternetDateTime]
-            if let date = standardFormatter.date(from: string) {
+            if let date = APIClient.dateTimeFormatter.date(from: string)
+                ?? (try? fractionalISO8601Style.parse(string))
+                ?? (try? standardISO8601Style.parse(string)) {
                 return date
             }
 
@@ -74,10 +67,6 @@ extension PollResponse {
                 debugDescription: "Invalid date string: \(string)"
             )
         }
-        return decoder
-    }
-
-    static func decode(from data: Data) -> PollResponse? {
-        try? makeJSONDecoder().decode(PollResponse.self, from: data)
+        return try? decoder.decode(PollResponse.self, from: data)
     }
 }

@@ -121,6 +121,7 @@ final class StreamWorkerTests: XCTestCase {
         let onResult: (PollResult) -> Void
         private(set) var startCount = 0
         private(set) var stopCount = 0
+        private(set) var resumeCount = 0
         private(set) var isRunning = false
 
         var summary: SessionUpdateSummary {
@@ -139,6 +140,12 @@ final class StreamWorkerTests: XCTestCase {
         func stop() {
             stopCount += 1
             isRunning = false
+        }
+
+        func resumeIfActive() -> Bool {
+            guard isRunning else { return false }
+            resumeCount += 1
+            return true
         }
 
         func emit(_ result: PollResult) {
@@ -840,5 +847,46 @@ final class StreamWorkerTests: XCTestCase {
         XCTAssertNil(weakWorker)
         XCTAssertEqual(capturedSource?.closeCount, 1)
         XCTAssertEqual(scheduler.activeTimerCount, 0)
+    }
+
+    // MARK: - resumeIfActive()
+
+    func testResumeIfActiveReturnsTrueWithoutReopeningWhenStreamIsActive() {
+        let h = makeHarness()
+        XCTAssertFalse(h.worker.resumeIfActive())
+
+        h.worker.start()
+        XCTAssertTrue(h.worker.resumeIfActive())
+        XCTAssertEqual(h.getSources().count, 1)
+        XCTAssertEqual(h.getSources()[0].closeCount, 0)
+        XCTAssertTrue(h.getFallbacks().isEmpty)
+    }
+
+    func testResumeIfActiveDelegatesToFallbackWorkerWhenFallenBack() {
+        let h = makeHarness()
+        h.worker.start()
+        h.getSources()[0].emitRefused()
+
+        let fallback = h.getFallbackWorkers()[0]
+        XCTAssertEqual(fallback.resumeCount, 0)
+        XCTAssertTrue(h.worker.resumeIfActive())
+        XCTAssertEqual(fallback.resumeCount, 1)
+
+        // If the fallback worker itself stopped, resumeIfActive returns false.
+        fallback.stop()
+        XCTAssertFalse(h.worker.resumeIfActive())
+        XCTAssertEqual(fallback.resumeCount, 1)
+    }
+
+    func testResumeIfActiveReturnsFalseAfterFinalOrStop() {
+        let finalHarness = makeHarness()
+        finalHarness.worker.start()
+        finalHarness.getSources()[0].emitFinal(makePollResponseJSON(sessionStatus: "COMPLETED"))
+        XCTAssertFalse(finalHarness.worker.resumeIfActive())
+
+        let stoppedHarness = makeHarness()
+        stoppedHarness.worker.start()
+        stoppedHarness.worker.stop()
+        XCTAssertFalse(stoppedHarness.worker.resumeIfActive())
     }
 }

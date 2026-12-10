@@ -1,8 +1,6 @@
 //
-//  SessionPoller.swift
+//  PollWorker.swift
 //  XenditComponents
-//
-//  Created by Ahmad X on 03/05/2026.
 //
 
 import Combine
@@ -23,138 +21,137 @@ enum PollResult: Equatable {
     case continuePolling
 }
 
-// MARK: - Session Poller
+// MARK: - Poll Worker
 
-final class SessionPoller {
+final class PollWorker: SessionUpdateWorker {
     typealias PollPublisherFactory = () -> AnyPublisher<PollResponse, APIClientError>
 
     static let defaultDelay: TimeInterval = 5.0
 
+    private let pollPublisher: PollPublisherFactory
+    private let delay: TimeInterval
+    private let timerScheduler: StreamTimerScheduler
+    private let onResult: (PollResult) -> Void
+
     private var activeCancellable: AnyCancellable?
     private var nextPollToken: StreamTimerToken?
     private var pollGeneration: UInt64 = 0
-    private let delay: TimeInterval
-    private let timerScheduler: StreamTimerScheduler
-    private(set) var isPolling = false
+    private(set) var started = false
+    private(set) var stopped = false
 
-    private var lastPollPublisher: PollPublisherFactory?
-    private var lastOnResult: ((PollResult) -> Void)?
-
-    init(
-        delay: TimeInterval = SessionPoller.defaultDelay,
-        timerScheduler: StreamTimerScheduler = DispatchQueueTimerScheduler(queue: .main)
-    ) {
-        self.delay = delay
-        self.timerScheduler = timerScheduler
+    var isRunning: Bool {
+        started && !stopped
     }
 
-    deinit {
-        stopPolling()
+    var summary: SessionUpdateSummary {
+        SessionUpdateSummary(mode: .poll)
     }
 
-    func startPolling(
+    convenience init(
         checkoutAPI: CheckoutAPI,
         sessionAuthKey: String,
         tokenRequestId: String?,
+        delay: TimeInterval = PollWorker.defaultDelay,
+        timerScheduler: StreamTimerScheduler = DispatchQueueTimerScheduler(queue: .main),
         onResult: @escaping (PollResult) -> Void
     ) {
-        startPolling(
+        self.init(
             pollPublisher: {
                 checkoutAPI.pollSession(sessionAuthKey: sessionAuthKey, tokenRequestId: tokenRequestId)
             },
+            delay: delay,
+            timerScheduler: timerScheduler,
             onResult: onResult
         )
     }
 
-    func startPolling(
+    init(
         pollPublisher: @escaping PollPublisherFactory,
+        delay: TimeInterval = PollWorker.defaultDelay,
+        timerScheduler: StreamTimerScheduler = DispatchQueueTimerScheduler(queue: .main),
         onResult: @escaping (PollResult) -> Void
     ) {
-        stopPolling()
-        lastPollPublisher = pollPublisher
-        lastOnResult = onResult
-        isPolling = true
-
-        poll(pollPublisher: pollPublisher, onResult: onResult)
+        self.pollPublisher = pollPublisher
+        self.delay = delay
+        self.timerScheduler = timerScheduler
+        self.onResult = onResult
     }
 
-    func stopPolling() {
+    deinit {
+        stop()
+    }
+
+    func start() {
+        guard !stopped, !started else { return }
+        started = true
+        poll()
+    }
+
+    func stop() {
+        started = false
+        stopped = true
+        cancelInFlight()
+    }
+
+    func resumeIfActive() -> Bool {
+        guard isRunning else { return false }
+        poll()
+        return true
+    }
+
+    private func cancelInFlight() {
         pollGeneration &+= 1
         activeCancellable?.cancel()
         activeCancellable = nil
         nextPollToken?.cancel()
         nextPollToken = nil
-        isPolling = false
     }
 
-    func resumePolling() {
-        guard !isPolling,
-              let pollPublisher = lastPollPublisher,
-              let onResult = lastOnResult else { return }
-        isPolling = true
-        poll(pollPublisher: pollPublisher, onResult: onResult)
-    }
-
-    private func poll(
-        pollPublisher: @escaping PollPublisherFactory,
-        onResult: @escaping (PollResult) -> Void
-    ) {
-        activeCancellable?.cancel()
-        activeCancellable = nil
-        nextPollToken?.cancel()
-        nextPollToken = nil
-        pollGeneration &+= 1
+    private func poll() {
+        cancelInFlight()
         let expectedGeneration = pollGeneration
 
         let cancellable = pollPublisher()
             .sink(receiveCompletion: { [weak self] completion in
                 guard let self,
-                      self.isPolling,
+                      self.isRunning,
                       self.pollGeneration == expectedGeneration else { return }
                 if case .failure(let error) = completion {
                     let errorCode = error.errorCode
                     let message = error.backendError?.message ?? "An unexpected error occurred"
-                    self.stopPolling()
-                    onResult(.pollFailed(errorCode: errorCode, message: message))
+                    self.stop()
+                    self.onResult(.pollFailed(errorCode: errorCode, message: message))
                 }
             }, receiveValue: { [weak self] response in
                 guard let self,
-                      self.isPolling,
+                      self.isRunning,
                       self.pollGeneration == expectedGeneration else { return }
                 let result = Self.interpretPollResponse(response)
                 switch result {
                 case .continuePolling:
-                    onResult(result)
-                    guard self.isPolling, self.pollGeneration == expectedGeneration else { return }
-                    self.scheduleNextPoll(
-                        pollPublisher: pollPublisher,
-                        onResult: onResult,
-                        generation: expectedGeneration
-                    )
+                    self.onResult(result)
+                    guard self.isRunning, self.pollGeneration == expectedGeneration else { return }
+                    self.scheduleNextPoll(generation: expectedGeneration)
                 default:
-                    self.stopPolling()
-                    onResult(result)
+                    self.stop()
+                    self.onResult(result)
                 }
             })
 
-        if isPolling && pollGeneration == expectedGeneration {
+        if isRunning && pollGeneration == expectedGeneration {
             activeCancellable = cancellable
         } else {
             cancellable.cancel()
         }
     }
 
-    private func scheduleNextPoll(
-        pollPublisher: @escaping PollPublisherFactory,
-        onResult: @escaping (PollResult) -> Void,
-        generation expectedGeneration: UInt64
-    ) {
+    private func scheduleNextPoll(generation expectedGeneration: UInt64) {
         nextPollToken?.cancel()
         nextPollToken = timerScheduler.schedule(after: delay) { [weak self] in
             guard let self,
-                  self.isPolling,
+                  self.isRunning,
                   self.pollGeneration == expectedGeneration else { return }
-            self.poll(pollPublisher: pollPublisher, onResult: onResult)
+            self.poll()
         }
     }
 

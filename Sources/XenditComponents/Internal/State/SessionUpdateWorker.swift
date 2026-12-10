@@ -48,6 +48,9 @@ protocol SessionUpdateWorker: AnyObject {
     var summary: SessionUpdateSummary { get }
     func start()
     func stop()
+    /// Refreshes or keeps session updates active if this worker is still usable.
+    /// Returns `true` if handled in place, or `false` if a fresh worker should be started.
+    func resumeIfActive() -> Bool
 }
 
 // MARK: - Timer Scheduling Abstraction
@@ -81,69 +84,6 @@ final class DispatchQueueTimerScheduler: StreamTimerScheduler {
         let item = DispatchWorkItem(block: action)
         queue.asyncAfter(deadline: .now() + max(0, delay), execute: item)
         return WorkItemToken(item)
-    }
-}
-
-// MARK: - Poll Worker
-
-final class PollWorker: SessionUpdateWorker {
-    private let poller: SessionPoller
-    private let checkoutAPI: CheckoutAPI
-    private let sessionAuthKey: String
-    private let tokenRequestId: String?
-    private let onResult: (PollResult) -> Void
-
-    private(set) var started = false
-    private(set) var stopped = false
-
-    var isRunning: Bool {
-        started && !stopped && poller.isPolling
-    }
-
-    var summary: SessionUpdateSummary {
-        SessionUpdateSummary(mode: .poll)
-    }
-
-    init(
-        checkoutAPI: CheckoutAPI,
-        sessionAuthKey: String,
-        tokenRequestId: String?,
-        poller: SessionPoller = SessionPoller(),
-        onResult: @escaping (PollResult) -> Void
-    ) {
-        self.checkoutAPI = checkoutAPI
-        self.sessionAuthKey = sessionAuthKey
-        self.tokenRequestId = tokenRequestId
-        self.poller = poller
-        self.onResult = onResult
-    }
-
-    func start() {
-        guard !stopped, !started else { return }
-        started = true
-        poller.startPolling(
-            checkoutAPI: checkoutAPI,
-            sessionAuthKey: sessionAuthKey,
-            tokenRequestId: tokenRequestId,
-            onResult: onResult
-        )
-    }
-
-    func stop() {
-        started = false
-        stopped = true
-        poller.stopPolling()
-    }
-
-    /// Cancels any delayed in-flight poll and kicks off a fresh poll request.
-    func restart() {
-        guard !stopped else { return }
-        if !started {
-            start()
-            return
-        }
-        poller.stopPolling()
-        poller.resumePolling()
     }
 }
 

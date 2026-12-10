@@ -226,26 +226,13 @@ extension XenditComponents {
 
     // MARK: - Session Updates (Streaming / Polling)
 
-    var isSessionUpdateRunning: Bool {
-        sessionUpdateWorker?.isRunning ?? false
-    }
-
     func stopSessionUpdates() {
         sessionUpdateWorker?.stop()
         sessionUpdateWorker = nil
     }
 
     func resumeSessionUpdates() {
-        if let streamWorker = sessionUpdateWorker as? StreamWorker,
-           streamWorker.isRunning,
-           !streamWorker.isClosedOnFinal {
-            if streamWorker.hasFallenBack {
-                streamWorker.restartFallbackPolling()
-            }
-            return
-        }
-        if let pollWorker = sessionUpdateWorker as? PollWorker, !pollWorker.stopped {
-            pollWorker.restart()
+        if sessionUpdateWorker?.resumeIfActive() == true {
             return
         }
         guard let context = lastSessionUpdateContext else { return }

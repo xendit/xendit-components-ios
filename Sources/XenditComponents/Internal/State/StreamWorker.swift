@@ -43,14 +43,6 @@ final class StreamWorker: SessionUpdateWorker {
         started && !stopped
     }
 
-    var hasFallenBack: Bool {
-        fallbackWorker != nil
-    }
-
-    var isClosedOnFinal: Bool {
-        receivedFinal
-    }
-
     var summary: SessionUpdateSummary {
         if let fallbackReason {
             return SessionUpdateSummary(mode: .streamFallbackPoll, fallbackReason: fallbackReason)
@@ -98,9 +90,12 @@ final class StreamWorker: SessionUpdateWorker {
         fallbackWorker?.stop()
     }
 
-    func restartFallbackPolling() {
-        guard isRunning, let pollWorker = fallbackWorker as? PollWorker else { return }
-        pollWorker.restart()
+    func resumeIfActive() -> Bool {
+        guard isRunning, !receivedFinal else { return false }
+        if let fallbackWorker {
+            return fallbackWorker.resumeIfActive()
+        }
+        return true
     }
 
     // MARK: - Stream Management
@@ -162,7 +157,7 @@ final class StreamWorker: SessionUpdateWorker {
             return
         }
 
-        let result = SessionPoller.interpretPollResponse(response)
+        let result = PollWorker.interpretPollResponse(response)
         onResult(result)
 
         if isFinal && !stopped {
@@ -229,34 +224,34 @@ final class StreamWorker: SessionUpdateWorker {
 
     // MARK: - App Lifecycle (Background / Foreground)
 
-    private func installLifecycleObservers() {
-        #if canImport(UIKit)
-        guard backgroundObserver == nil, foregroundObserver == nil else { return }
-
-        backgroundObserver = notificationCenter.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            let work: () -> Void = { self?.handleDidEnterBackground() }
+    #if canImport(UIKit)
+    private func observeOnMain(
+        _ name: Notification.Name,
+        handler: @escaping (StreamWorker) -> Void
+    ) -> NSObjectProtocol {
+        notificationCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+            let work = { [weak self] in
+                guard let self else { return }
+                handler(self)
+            }
             if Thread.isMainThread {
                 work()
             } else {
                 DispatchQueue.main.async(execute: work)
             }
         }
+    }
+    #endif
 
-        foregroundObserver = notificationCenter.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            let work: () -> Void = { self?.handleWillEnterForeground() }
-            if Thread.isMainThread {
-                work()
-            } else {
-                DispatchQueue.main.async(execute: work)
-            }
+    private func installLifecycleObservers() {
+        #if canImport(UIKit)
+        guard backgroundObserver == nil, foregroundObserver == nil else { return }
+
+        backgroundObserver = observeOnMain(UIApplication.didEnterBackgroundNotification) {
+            $0.handleDidEnterBackground()
+        }
+        foregroundObserver = observeOnMain(UIApplication.willEnterForegroundNotification) {
+            $0.handleWillEnterForeground()
         }
         #endif
     }
@@ -281,7 +276,7 @@ final class StreamWorker: SessionUpdateWorker {
     private func handleWillEnterForeground() {
         guard pausedForBackground else { return }
         pausedForBackground = false
-        guard isRunning, !stopped, fallbackWorker == nil, !receivedFinal else { return }
+        guard isRunning, fallbackWorker == nil, !receivedFinal else { return }
         openStream()
     }
 }

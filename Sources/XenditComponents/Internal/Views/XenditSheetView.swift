@@ -310,9 +310,7 @@ struct XenditSheetView: View {
     
     private func resumePolling() {
         clearActionState()
-        if !sdk.isSessionUpdateRunning || !stateStore.isPolling {
-            stateStore.isPolling = true
-        }
+        stateStore.isPolling = true
         sdk.resumeSessionUpdates()
     }
 

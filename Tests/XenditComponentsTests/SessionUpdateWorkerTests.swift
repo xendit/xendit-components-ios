@@ -70,6 +70,7 @@ final class SessionUpdateWorkerTests: XCTestCase {
         var summary: SessionUpdateSummary { SessionUpdateSummary(mode: .stream) }
         private(set) var startCount = 0
         private(set) var stopCount = 0
+        private(set) var resumeCount = 0
 
         func start() {
             startCount += 1
@@ -79,6 +80,12 @@ final class SessionUpdateWorkerTests: XCTestCase {
         func stop() {
             stopCount += 1
             isRunning = false
+        }
+
+        func resumeIfActive() -> Bool {
+            guard isRunning else { return false }
+            resumeCount += 1
+            return true
         }
     }
 
@@ -304,27 +311,33 @@ final class SessionUpdateWorkerTests: XCTestCase {
         }
     }
 
-    // MARK: - SessionPoller Scheduling & Immediate First Delivery
+    // MARK: - PollWorker Scheduling, Lifecycle & Immediate First Delivery
 
-    func testSessionPollerDeliversFirstResponseImmediatelyWithoutDelay() throws {
+    func testPollWorkerDeliversFirstResponseImmediatelyWithoutDelay() throws {
         let scheduler = FakeTimerScheduler()
-        let poller = SessionPoller(delay: 5.0, timerScheduler: scheduler)
         let completedResponse = try decodePollResponse(sessionStatus: "COMPLETED")
         let subject = PassthroughSubject<PollResponse, APIClientError>()
 
         var requestCount = 0
         var results: [PollResult] = []
 
-        poller.startPolling(
+        let worker = PollWorker(
             pollPublisher: {
                 requestCount += 1
                 return subject.eraseToAnyPublisher()
             },
+            delay: 5.0,
+            timerScheduler: scheduler,
             onResult: { results.append($0) }
         )
 
+        XCTAssertFalse(worker.isRunning)
+        XCTAssertEqual(worker.summary, SessionUpdateSummary(mode: .poll))
+
+        worker.start()
+
         XCTAssertEqual(requestCount, 1)
-        XCTAssertTrue(poller.isPolling)
+        XCTAssertTrue(worker.isRunning)
         XCTAssertEqual(scheduler.activeTimerCount, 0)
 
         // Response arrives at t=0 and must be delivered immediately with no 5s delay.
@@ -332,29 +345,31 @@ final class SessionUpdateWorkerTests: XCTestCase {
         subject.send(completion: .finished)
 
         XCTAssertEqual(results, [.sessionComplete])
-        XCTAssertFalse(poller.isPolling)
+        XCTAssertFalse(worker.isRunning)
         XCTAssertEqual(scheduler.activeTimerCount, 0)
         XCTAssertEqual(scheduler.now, 0)
     }
 
-    func testSessionPollerAppliesDelayBetweenPollsAndCancelsOnStop() throws {
+    func testPollWorkerAppliesDelayBetweenPollsAndCancelsOnStop() throws {
         let scheduler = FakeTimerScheduler()
-        let poller = SessionPoller(delay: 5.0, timerScheduler: scheduler)
         let activeResponse = try decodePollResponse(sessionStatus: "ACTIVE")
         let completedResponse = try decodePollResponse(sessionStatus: "COMPLETED")
 
         var subjects: [PassthroughSubject<PollResponse, APIClientError>] = []
         var results: [PollResult] = []
 
-        poller.startPolling(
+        let worker = PollWorker(
             pollPublisher: {
                 let subject = PassthroughSubject<PollResponse, APIClientError>()
                 subjects.append(subject)
                 return subject.eraseToAnyPublisher()
             },
+            delay: 5.0,
+            timerScheduler: scheduler,
             onResult: { results.append($0) }
         )
 
+        worker.start()
         XCTAssertEqual(subjects.count, 1)
 
         // First response delivers immediately, then schedules next poll 5s later.
@@ -379,57 +394,65 @@ final class SessionUpdateWorkerTests: XCTestCase {
         subjects[1].send(completion: .finished)
 
         XCTAssertEqual(results, [.continuePolling, .sessionComplete])
-        XCTAssertFalse(poller.isPolling)
+        XCTAssertFalse(worker.isRunning)
         XCTAssertEqual(scheduler.activeTimerCount, 0)
 
         // Stopping during an inter-poll wait must cancel the scheduled next poll.
         subjects.removeAll()
         results.removeAll()
-        poller.startPolling(
+        let secondWorker = PollWorker(
             pollPublisher: {
                 let subject = PassthroughSubject<PollResponse, APIClientError>()
                 subjects.append(subject)
                 return subject.eraseToAnyPublisher()
             },
+            delay: 5.0,
+            timerScheduler: scheduler,
             onResult: { results.append($0) }
         )
+        secondWorker.start()
         subjects[0].send(activeResponse)
         subjects[0].send(completion: .finished)
         XCTAssertEqual(scheduler.activeTimerCount, 1)
 
-        poller.stopPolling()
-        XCTAssertFalse(poller.isPolling)
+        secondWorker.stop()
+        XCTAssertFalse(secondWorker.isRunning)
         XCTAssertEqual(scheduler.activeTimerCount, 0)
 
         scheduler.advance(by: 10.0)
         XCTAssertEqual(subjects.count, 1)
     }
 
-    func testSessionPollerResumeCancelsDelayAndPollsImmediately() throws {
+    func testPollWorkerResumeIfActiveCancelsDelayAndPollsImmediately() throws {
         let scheduler = FakeTimerScheduler()
-        let poller = SessionPoller(delay: 5.0, timerScheduler: scheduler)
         let activeResponse = try decodePollResponse(sessionStatus: "ACTIVE")
         let completedResponse = try decodePollResponse(sessionStatus: "COMPLETED")
 
         var subjects: [PassthroughSubject<PollResponse, APIClientError>] = []
         var results: [PollResult] = []
 
-        poller.startPolling(
+        let worker = PollWorker(
             pollPublisher: {
                 let subject = PassthroughSubject<PollResponse, APIClientError>()
                 subjects.append(subject)
                 return subject.eraseToAnyPublisher()
             },
+            delay: 5.0,
+            timerScheduler: scheduler,
             onResult: { results.append($0) }
         )
 
+        // Unstarted worker is not active.
+        XCTAssertFalse(worker.resumeIfActive())
+        XCTAssertEqual(subjects.count, 0)
+
+        worker.start()
         subjects[0].send(activeResponse)
         subjects[0].send(completion: .finished)
         XCTAssertEqual(scheduler.activeTimerCount, 1)
 
-        // Simulate PollWorker.restart() (stop + resume) during inter-poll delay.
-        poller.stopPolling()
-        poller.resumePolling()
+        // Resuming during inter-poll delay cancels timer and polls immediately.
+        XCTAssertTrue(worker.resumeIfActive())
 
         XCTAssertEqual(subjects.count, 2)
         XCTAssertEqual(scheduler.activeTimerCount, 0)
@@ -437,19 +460,87 @@ final class SessionUpdateWorkerTests: XCTestCase {
         subjects[1].send(completedResponse)
         subjects[1].send(completion: .finished)
         XCTAssertEqual(results, [.continuePolling, .sessionComplete])
+        XCTAssertFalse(worker.isRunning)
+        XCTAssertFalse(worker.resumeIfActive())
     }
 
-    func testSessionPollerDeliversFailureImmediatelyWithoutDelay() {
+    func testPollWorkerResumeIfActiveCancelsInFlightPollAndIgnoresStaleResponse() throws {
         let scheduler = FakeTimerScheduler()
-        let poller = SessionPoller(delay: 5.0, timerScheduler: scheduler)
+        let activeResponse = try decodePollResponse(sessionStatus: "ACTIVE")
+        let completedResponse = try decodePollResponse(sessionStatus: "COMPLETED")
+
+        var subjects: [PassthroughSubject<PollResponse, APIClientError>] = []
         var results: [PollResult] = []
 
-        poller.startPolling(
+        let worker = PollWorker(
+            pollPublisher: {
+                let subject = PassthroughSubject<PollResponse, APIClientError>()
+                subjects.append(subject)
+                return subject.eraseToAnyPublisher()
+            },
+            delay: 5.0,
+            timerScheduler: scheduler,
+            onResult: { results.append($0) }
+        )
+
+        worker.start()
+        XCTAssertEqual(subjects.count, 1)
+
+        XCTAssertTrue(worker.resumeIfActive())
+        XCTAssertEqual(subjects.count, 2)
+
+        // Late emission from superseded first request must be ignored.
+        subjects[0].send(activeResponse)
+        subjects[0].send(completion: .finished)
+        XCTAssertTrue(results.isEmpty)
+
+        subjects[1].send(completedResponse)
+        subjects[1].send(completion: .finished)
+        XCTAssertEqual(results, [.sessionComplete])
+        XCTAssertFalse(worker.isRunning)
+    }
+
+    func testPollWorkerStartIsIdempotentAndDoesNotRestartAfterStop() {
+        let scheduler = FakeTimerScheduler()
+        var requestCount = 0
+
+        let worker = PollWorker(
+            pollPublisher: {
+                requestCount += 1
+                return Empty(completeImmediately: false).eraseToAnyPublisher()
+            },
+            delay: 5.0,
+            timerScheduler: scheduler,
+            onResult: { _ in }
+        )
+
+        worker.start()
+        worker.start()
+        XCTAssertEqual(requestCount, 1)
+
+        worker.stop()
+        XCTAssertFalse(worker.isRunning)
+
+        worker.start()
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertFalse(worker.isRunning)
+        XCTAssertFalse(worker.resumeIfActive())
+    }
+
+    func testPollWorkerDeliversFailureImmediatelyWithoutDelay() {
+        let scheduler = FakeTimerScheduler()
+        var results: [PollResult] = []
+
+        let worker = PollWorker(
             pollPublisher: {
                 Fail(error: APIClientError(.noInternet)).eraseToAnyPublisher()
             },
+            delay: 5.0,
+            timerScheduler: scheduler,
             onResult: { results.append($0) }
         )
+
+        worker.start()
 
         XCTAssertEqual(results.count, 1)
         if case .pollFailed = results[0] {
@@ -457,35 +548,90 @@ final class SessionUpdateWorkerTests: XCTestCase {
         } else {
             XCTFail("Expected .pollFailed, got \(results[0])")
         }
-        XCTAssertFalse(poller.isPolling)
+        XCTAssertFalse(worker.isRunning)
         XCTAssertEqual(scheduler.activeTimerCount, 0)
     }
 
-    func testSessionPollerStopInsideContinuePollingPreventsNextPoll() throws {
+    func testPollWorkerStopInsideContinuePollingPreventsNextPoll() throws {
         let scheduler = FakeTimerScheduler()
-        let poller = SessionPoller(delay: 5.0, timerScheduler: scheduler)
         let activeResponse = try decodePollResponse(sessionStatus: "ACTIVE")
         var requestCount = 0
+        var workerRef: PollWorker?
 
-        poller.startPolling(
+        let worker = PollWorker(
             pollPublisher: {
                 requestCount += 1
                 return Just(activeResponse)
                     .setFailureType(to: APIClientError.self)
                     .eraseToAnyPublisher()
             },
+            delay: 5.0,
+            timerScheduler: scheduler,
             onResult: { result in
                 if case .continuePolling = result {
-                    poller.stopPolling()
+                    workerRef?.stop()
                 }
             }
         )
+        workerRef = worker
+
+        worker.start()
 
         XCTAssertEqual(requestCount, 1)
-        XCTAssertFalse(poller.isPolling)
+        XCTAssertFalse(worker.isRunning)
         XCTAssertEqual(scheduler.activeTimerCount, 0)
         scheduler.advance(by: 10.0)
         XCTAssertEqual(requestCount, 1)
+    }
+
+    func testPollWorkerDeallocationCancelsPendingTimerWithoutRetainCycle() throws {
+        let scheduler = FakeTimerScheduler()
+        let activeResponse = try decodePollResponse(sessionStatus: "ACTIVE")
+        weak var weakWorker: PollWorker?
+
+        do {
+            let worker = PollWorker(
+                pollPublisher: {
+                    Just(activeResponse)
+                        .setFailureType(to: APIClientError.self)
+                        .eraseToAnyPublisher()
+                },
+                delay: 5.0,
+                timerScheduler: scheduler,
+                onResult: { _ in }
+            )
+            weakWorker = worker
+            worker.start()
+            XCTAssertEqual(scheduler.activeTimerCount, 1)
+        }
+
+        XCTAssertNil(weakWorker)
+        XCTAssertEqual(scheduler.activeTimerCount, 0)
+    }
+
+    // MARK: - PollResponse Date Decoding
+
+    func testPollResponseDecodeRejectsInvalidDateString() {
+        let json = """
+        {
+          "session": {
+            "payment_session_id": "ps-123",
+            "created": "not-a-date",
+            "updated": "2026-04-04T12:00:00.000Z",
+            "status": "ACTIVE",
+            "reference_id": "ref-1",
+            "currency": "IDR",
+            "amount": 10000,
+            "country": "ID",
+            "expires_at": "2026-04-05T12:00:00.000Z",
+            "session_type": "PAY",
+            "mode": "COMPONENTS",
+            "locale": "en",
+            "components_configuration": { "origins": [] }
+          }
+        }
+        """
+        XCTAssertNil(PollResponse.decode(from: Data(json.utf8)))
     }
 
     // MARK: - XenditComponents Submission / Action Telemetry Guards
@@ -535,12 +681,51 @@ final class SessionUpdateWorkerTests: XCTestCase {
         spy.start()
         sdk.sessionUpdateWorker = spy
 
-        XCTAssertTrue(sdk.isSessionUpdateRunning)
+        XCTAssertTrue(spy.isRunning)
 
         sdk.stopSessionUpdates()
 
         XCTAssertEqual(spy.stopCount, 1)
-        XCTAssertFalse(sdk.isSessionUpdateRunning)
+        XCTAssertFalse(spy.isRunning)
         XCTAssertNil(sdk.sessionUpdateWorker)
+    }
+
+    @MainActor
+    func testResumeSessionUpdatesDelegatesToActiveWorkerWithoutReplacingIt() {
+        let sdk = XenditComponents(componentsSdkKey: "test-key")
+        let spy = SpySessionUpdateWorker()
+        spy.start()
+        sdk.sessionUpdateWorker = spy
+
+        sdk.resumeSessionUpdates()
+
+        XCTAssertEqual(spy.resumeCount, 1)
+        XCTAssertEqual(spy.stopCount, 0)
+        XCTAssertTrue(sdk.sessionUpdateWorker === spy)
+    }
+
+    @MainActor
+    func testResumeSessionUpdatesRecreatesWorkerWhenCurrentWorkerIsInactive() {
+        let sdk = XenditComponents(componentsSdkKey: "test-key")
+        let spy = SpySessionUpdateWorker() // not running -> resumeIfActive() returns false
+        sdk.sessionUpdateWorker = spy
+        sdk.lastSessionUpdateContext = SessionUpdateContext(
+            parsedKey: ParsedSdkKey(
+                sessionAuthKey: "ps-auth-1",
+                hostId: "sd",
+                publicKey: "xnd_public_development_test",
+                signature: "sig-1"
+            ),
+            tokenRequestId: nil,
+            onResult: { _ in }
+        )
+
+        sdk.resumeSessionUpdates()
+        defer { sdk.stopSessionUpdates() }
+
+        XCTAssertEqual(spy.resumeCount, 0)
+        XCTAssertEqual(spy.stopCount, 1)
+        XCTAssertFalse(sdk.sessionUpdateWorker === spy)
+        XCTAssertTrue(sdk.sessionUpdateWorker is PollWorker)
     }
 }
