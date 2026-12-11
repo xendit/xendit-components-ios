@@ -19,11 +19,13 @@ extension SessionResponse {
         let channels: [Channel]?
         let channelUiGroups: [ChannelUIGroup]?
         let digitalWallets: DigitalWallets?
+        let experiments: Experiments?
         
         enum CodingKeys: String, CodingKey {
             case session, business, customer, channels
             case channelUiGroups = "channel_ui_groups"
             case digitalWallets = "digital_wallets"
+            case experiments
         }
     }
 }

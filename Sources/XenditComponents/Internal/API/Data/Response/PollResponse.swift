@@ -46,4 +46,27 @@ extension PollResponse {
             case message2 = "message_2"
         }
     }
+
+    private static let fractionalISO8601Style = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let standardISO8601Style = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
+    static func decode(from data: Data) -> PollResponse? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let string = try container.decode(String.self)
+
+            if let date = APIClient.dateTimeFormatter.date(from: string)
+                ?? (try? fractionalISO8601Style.parse(string))
+                ?? (try? standardISO8601Style.parse(string)) {
+                return date
+            }
+
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Invalid date string: \(string)"
+            )
+        }
+        return try? decoder.decode(PollResponse.self, from: data)
+    }
 }

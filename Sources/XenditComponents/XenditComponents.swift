@@ -95,6 +95,7 @@ public final class XenditComponents: ObservableObject {
         activeSDK = sdk
 
         let sheetView = XenditSheetView(sdk: sdk) { result in
+            sdk.stopSessionUpdates()
             viewController.dismiss(animated: true) {
                 sdk.eventListeners.removeAll()
                 activeSDK = nil
@@ -127,7 +128,9 @@ public final class XenditComponents: ObservableObject {
     var lastPaymentRequestId: String?
     let checkoutAPI: CheckoutAPI
     var eventListeners: [XenditEventListener] = []
-    var poller = SessionPoller()
+    var sessionUpdateWorker: SessionUpdateWorker?
+    var sessionUpdateSummary: SessionUpdateSummary?
+    var lastSessionUpdateContext: SessionUpdateContext?
     var applePayController: ApplePayController?
     var cancellables = Set<AnyCancellable>()
 
@@ -143,7 +146,7 @@ public final class XenditComponents: ObservableObject {
 
     // MARK: - Initializer
 
-    private init(componentsSdkKey: String, merchantPreferredPaymentMethod: [XenditPaymentMethod]? = nil) {
+    init(componentsSdkKey: String, merchantPreferredPaymentMethod: [XenditPaymentMethod]? = nil) {
         self.componentsSdkKey = componentsSdkKey
         self.merchantPreferredPaymentMethod = merchantPreferredPaymentMethod
         self.stateStore = SDKStateStore()
@@ -213,6 +216,7 @@ public final class XenditComponents: ObservableObject {
                 self.stateStore.channelUiGroups = response.channelUiGroups ?? []
                 self.stateStore.phoneCountryCode = response.session.country
                 self.stateStore.digitalWallets = response.digitalWallets
+                self.stateStore.experiments = response.experiments
 
                 self.applyMerchantPreferences()
 
@@ -445,13 +449,16 @@ public final class XenditComponents: ObservableObject {
         switch event {
         case .sessionComplete:
             sessionReachedTerminalState = true
-            telemetry?.append(TelemetryEvents.end(success: true, status: "succeeded"))
+            stopSessionUpdates()
+            telemetry?.append(TelemetryEvents.end(success: true, status: "succeeded", sessionUpdate: sessionUpdateSummary))
         case .sessionCanceled:
             sessionReachedTerminalState = true
-            telemetry?.append(TelemetryEvents.end(success: false, status: "canceled"))
+            stopSessionUpdates()
+            telemetry?.append(TelemetryEvents.end(success: false, status: "canceled", sessionUpdate: sessionUpdateSummary))
         case .sessionExpired:
             sessionReachedTerminalState = true
-            telemetry?.append(TelemetryEvents.end(success: false, status: "expired"))
+            stopSessionUpdates()
+            telemetry?.append(TelemetryEvents.end(success: false, status: "expired", sessionUpdate: sessionUpdateSummary))
         default:
             break
         }

@@ -101,7 +101,7 @@ extension XenditComponents {
             }
         }
 
-        return startPolling(parsedKey: parsedKey, tokenRequestId: tokenRequestId)
+        return startSessionUpdates(parsedKey: parsedKey, tokenRequestId: tokenRequestId)
     }
 
     private func handleRequiresAction(_ actions: [PaymentResponse.Action]) {
@@ -224,9 +224,26 @@ extension XenditComponents {
         return Just(()).setFailureType(to: Error.self).eraseToAnyPublisher()
     }
 
-    // MARK: - Polling
+    // MARK: - Session Updates (Streaming / Polling)
 
-    private func startPolling(
+    func stopSessionUpdates() {
+        sessionUpdateWorker?.stop()
+        sessionUpdateWorker = nil
+    }
+
+    func resumeSessionUpdates() {
+        if sessionUpdateWorker?.resumeIfActive() == true {
+            return
+        }
+        guard let context = lastSessionUpdateContext else { return }
+        startSessionUpdateWorker(
+            parsedKey: context.parsedKey,
+            tokenRequestId: context.tokenRequestId,
+            onResult: context.onResult
+        )
+    }
+
+    private func startSessionUpdates(
         parsedKey: ParsedSdkKey,
         tokenRequestId: String?
     ) -> AnyPublisher<Void, Error> {
@@ -236,22 +253,65 @@ extension XenditComponents {
                 promise(.failure(URLError(.cancelled)))
                 return
             }
-            self.poller.startPolling(
-                checkoutAPI: self.checkoutAPI,
-                sessionAuthKey: parsedKey.sessionAuthKey,
-                tokenRequestId: tokenRequestId
-            ) { [weak self] result in
+
+            var didResolve = false
+            let handleResult: (PollResult) -> Void = { [weak self] result in
                 guard let self else { return }
-                self.handlePollResult(result)
-                if case .continuePolling = result { return }
+                if case .continuePolling = result {
+                    return
+                }
+                self.stopSessionUpdates()
                 self.stateStore.isPolling = false
-                promise(.success(()))
+                self.handlePollResult(result)
+                if !didResolve {
+                    didResolve = true
+                    promise(.success(()))
+                }
             }
+
+            self.lastSessionUpdateContext = SessionUpdateContext(
+                parsedKey: parsedKey,
+                tokenRequestId: tokenRequestId,
+                onResult: handleResult
+            )
+            self.startSessionUpdateWorker(
+                parsedKey: parsedKey,
+                tokenRequestId: tokenRequestId,
+                onResult: handleResult
+            )
         }
         .eraseToAnyPublisher()
     }
 
-    private func handlePollResult(_ result: PollResult) {
+    private func startSessionUpdateWorker(
+        parsedKey: ParsedSdkKey,
+        tokenRequestId: String?,
+        onResult: @escaping (PollResult) -> Void
+    ) {
+        stopSessionUpdates()
+        let worker = SessionUpdateWorkerFactory.create(
+            experiments: stateStore.experiments,
+            checkoutAPI: checkoutAPI,
+            baseURL: parsedKey.baseURL,
+            sessionAuthKey: parsedKey.sessionAuthKey,
+            tokenRequestId: tokenRequestId,
+            onResult: onResult,
+            onFallback: { [weak self] reason in
+                self?.sessionUpdateSummary = SessionUpdateSummary(
+                    mode: .streamFallbackPoll,
+                    fallbackReason: reason
+                )
+            }
+        )
+        sessionUpdateWorker = worker
+        sessionUpdateSummary = worker.summary
+        worker.start()
+    }
+
+    func handlePollResult(_ result: PollResult) {
+        if case .continuePolling = result {
+            return
+        }
         if let scope = actionTelemetryScope {
             telemetry?.append(TelemetryEvents.actionClose(success: true))
             telemetry?.popScope(scope)
@@ -454,4 +514,12 @@ extension XenditComponents {
 enum SubmissionResult {
     case paymentRequest(PaymentRequestResponse)
     case paymentToken(PaymentTokenResponse)
+}
+
+// MARK: - SessionUpdateContext
+
+struct SessionUpdateContext {
+    let parsedKey: ParsedSdkKey
+    let tokenRequestId: String?
+    let onResult: (PollResult) -> Void
 }

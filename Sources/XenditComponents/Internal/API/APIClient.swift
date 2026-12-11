@@ -12,6 +12,7 @@ import Network
 final class APIClient {
     static private(set) var shared = APIClient(config: .init(), settings: .init())
     
+    let config: Config
     let settings: Settings
     
     private(set) var hasInternet = true
@@ -60,7 +61,6 @@ final class APIClient {
     
     // MARK: - Private
     
-    private let config: Config
     private let urlCache: URLCache
     private let normalSession: URLSession
     private let noCacheSession: URLSession //Rename this as normal Session

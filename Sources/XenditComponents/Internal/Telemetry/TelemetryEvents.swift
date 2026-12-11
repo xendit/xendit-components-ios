@@ -99,9 +99,19 @@ enum TelemetryEvents {
     }
 
     /// On session complete, expiry, or cancellation.
-    static func end(success: Bool, status: String) -> SessionTelemetryEvent {
-        SessionTelemetryEvent(stage: "CHECKOUT_END", success: success,
-                              metadata: ["status": status])
+    static func end(
+        success: Bool,
+        status: String,
+        sessionUpdate: SessionUpdateSummary? = nil
+    ) -> SessionTelemetryEvent {
+        var meta: [String: Any] = ["status": status]
+        if let mode = sessionUpdate?.mode.rawValue {
+            meta["session_update"] = mode
+        }
+        if let fallbackReason = sessionUpdate?.fallbackReason?.rawValue {
+            meta["stream_fallback_reason"] = fallbackReason
+        }
+        return SessionTelemetryEvent(stage: "CHECKOUT_END", success: success, metadata: meta)
     }
 
     /// On session-level pending state (not PR/PT pending).
